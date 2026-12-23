@@ -57,15 +57,6 @@ Metrolist is free and open-source. Donations support its development.
   <a href="https://github.com/sponsors/adrielggmotion"><img src="https://img.shields.io/badge/Sponsor-adrielggmotion-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor adrielggmotion" /></a>
 </p>
 
-<details>
-  <summary>Donate Monero to Mo Agamy</summary>
-  <p>
-    <img src="assets/XMR.png" alt="Monero QR code" width="150" />
-  </p>
-
-44XjSELSWcgJTZiCKzjpCQWyXhokrH9RqH3rpp35FkSKi57T25hniHWHQNhLeXyFn3DDYqufmfRB1iEtENerZpJc7xJCcqt
-
-</details>
 </div>
 
 <br>
@@ -129,7 +120,7 @@ Metrofork builds on these projects and services.
 <br>
 
 > [!WARNING]
-> <h2>Legal disclaimer</h2>
+> <h3>Legal disclaimer</h3>
 > <p>This project is not affiliated with, funded, authorized or endorsed by YouTube, Google LLC, MetroList MLS, or their affiliates and subsidiaries.</p>
 >
 > <p>All trademarks, service marks, and intellectual property rights referenced in this project belong to their respective owners.</p>
@@ -139,7 +130,5 @@ Metrofork builds on these projects and services.
 <div align="center">
 
 **Original Metrolist developed by [the Metrolist development team](https://github.com/MetrolistGroup)**
-
-**This project stands with Palestine 🇵🇸**
 
 </div>
