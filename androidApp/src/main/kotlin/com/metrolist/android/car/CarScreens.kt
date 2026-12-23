@@ -2,6 +2,7 @@ package com.metrolist.android.car
 
 import android.content.ComponentName
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.support.v4.media.session.MediaSessionCompat
 import androidx.annotation.DrawableRes
@@ -45,6 +46,7 @@ import com.metrolist.android.playback.AutomotiveMediaIds
 import com.metrolist.android.playback.MediaArtworkProvider
 import com.metrolist.android.playback.MusicService
 import com.metrolist.android.playback.squareMediaArtworkUri
+import com.metrolist.shared.settings.Settings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -256,11 +258,22 @@ internal class CarBrowseScreen(
             ).build()
 
     override fun onGetTemplate(): Template {
-        val header =
+        val headerBuilder =
             Header
                 .Builder()
                 .setStartHeaderAction(if (parentId == AutomotiveMediaIds.ROOT && page == 0) Action.APP_ICON else Action.BACK)
                 .setTitle(title)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && Settings.shared.voiceSearchEnabled) {
+            headerBuilder.addEndHeaderAction(
+                Action
+                    .Builder()
+                    .setIcon(carIcon(carContext, R.drawable.ic_widget_mic))
+                    .setOnClickListener { screenManager.pushWithinLimit(CarVoiceSearchScreen(carContext, media)) }
+                    .build(),
+            )
+        }
+        val header =
+            headerBuilder
                 .addEndHeaderAction(
                     Action
                         .Builder()
@@ -462,8 +475,9 @@ internal class CarNowPlayingScreen(
 internal class CarSearchScreen(
     carContext: CarContext,
     private val media: CarMediaConnection,
+    initialQuery: String = "",
 ) : Screen(carContext) {
-    private var query = ""
+    private var query = initialQuery.trim()
     private var results: List<MediaItem>? = null
     private var loading = false
     private var failed = false
@@ -475,6 +489,10 @@ internal class CarSearchScreen(
         object : SearchTemplate.SearchCallback {
             override fun onSearchSubmitted(searchText: String) = search(searchText.trim())
         }
+
+    init {
+        if (query.isNotEmpty()) search(query)
+    }
 
     private fun search(text: String) {
         if (text.isEmpty()) return

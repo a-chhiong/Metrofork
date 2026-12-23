@@ -1445,6 +1445,10 @@
     <string name="voice_search_language">Language</string>
     <!-- Translators: Supporting text beneath the voice search language setting. -->
     <string name="voice_search_language_desc">Language for voice search. System default follows the phone.</string>
+    <!-- Translators: Error message shown in Android Auto when microphone permission is missing on the phone. -->
+    <string name="car_voice_search_permission_required">Allow microphone permission on your phone to use voice search.</string>
+    <!-- Translators: Error message shown in Android Auto when speech recognition did not hear a query. -->
+    <string name="car_voice_search_no_match">Could not hear anything. Try again.</string>
 
     <!-- Settings: Backup & Restore -->
     <!-- Translators: Heading for restore in the Backup & Restore. -->
