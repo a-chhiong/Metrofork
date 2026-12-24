@@ -21,12 +21,14 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Check out fork main
         uses: actions/checkout@v4
         with:
           ref: main
           fetch-depth: 0
+          submodules: recursive
           # Needs a fine-grained token with Contents and Workflows write access.
           token: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
 
@@ -38,14 +40,14 @@ jobs:
           git remote add upstream https://github.com/MetrolistGroup/Metrolist.git
           git fetch upstream main
           before="$(git rev-parse HEAD)"
-          finalize_and_push() {
+          finalize_merge() {
             python3 scripts/sync_fork_strings.py --upstream-ref upstream/main
             python3 scripts/check_compose_resource_escapes.py
             if ! git diff --quiet -- shared/src/commonMain/composeResources/values/strings.xml; then
               git add shared/src/commonMain/composeResources/values/strings.xml
               git commit --amend --no-edit
             fi
-            git push origin main
+            git submodule update --init --recursive
             echo "updated=true" >> "$GITHUB_OUTPUT"
           }
           # Keep fork changes on conflicting lines while taking other upstream updates.
@@ -54,7 +56,7 @@ jobs:
               echo "updated=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            finalize_and_push
+            finalize_merge
             exit 0
           fi
           mapfile -t conflicts < <(git diff --name-only --diff-filter=U)
@@ -74,7 +76,51 @@ jobs:
             exit 1
           fi
           git commit --no-edit
-          finalize_and_push
+          finalize_merge
+
+      - name: Prepare CI Gradle
+        if: steps.merge.outputs.updated == 'true'
+        uses: ./.github/actions/prepare-ci-gradle
+        with:
+          cache-scope: fork-android-debug
+          persist-configuration-cache: 'false'
+
+      - name: Set up Android SDK
+        if: steps.merge.outputs.updated == 'true'
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          accept-android-sdk-licenses: false
+          packages: ''
+
+      - name: Install Android SDK packages
+        if: steps.merge.outputs.updated == 'true'
+        shell: bash
+        run: android --sdk="$ANDROID_HOME" --no-metrics sdk install platform-tools < <(yes)
+
+      - name: Verify Android compilation
+        if: steps.merge.outputs.updated == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew \
+            :shared:compileAndroidMain \
+            :androidApp:compileStandardDebugKotlin \
+            --no-daemon \
+            --no-configuration-cache \
+            --max-workers="$(nproc)" \
+            "-Dorg.gradle.jvmargs=-Xmx8g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC -Dfile.encoding=UTF-8"
+
+      - name: Push failed sync branch
+        if: failure() && steps.merge.outputs.updated == 'true'
+        run: |
+          git push --force origin HEAD:refs/heads/sync/upstream-failed
+          echo "::error::Android compilation failed after merging upstream/main. main was NOT updated; inspect branch sync/upstream-failed."
+
+      - name: Push verified main
+        if: steps.merge.outputs.updated == 'true'
+        run: |
+          git push origin main
+          git push origin --delete sync/upstream-failed 2>/dev/null || true
 
       - name: Trigger Android release
         if: steps.merge.outputs.updated == 'true'
