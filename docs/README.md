@@ -27,8 +27,10 @@ Read these when working on the corresponding feature. They are not prerequisites
 | Shared rooms, codecs and invitation links | [Listen Together](listen-together.md) |
 | Lyrics translation models and their monthly update | [AI translation models](ai-translation-models.md) |
 | Playback failures and automatic error skipping | [Playback errors](playback.md) |
+| Mix beat model and its file format | [Mix model](mix-model.md) |
 | Audio processing and equalizer profiles | [Audio processing](audio-processing.md) |
 | iOS casting and LAN streaming | [iOS casting](ios-casting.md) |
+| Sendspin speakers and Music Assistant | [Sendspin](sendspin.md) |
 | iOS Opus playback | [iOS Opus](ios-opus.md) |
 
 ## Release and CI
