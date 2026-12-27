@@ -33,9 +33,14 @@ dependencyResolutionManagement {
         if (useMavenLocalInnerTubeX) mavenLocal()
         google()
         mavenCentral()
-        maven {
-            setUrl("https://jitpack.io")
-            content {
+        exclusiveContent {
+            if (useMavenLocalInnerTubeX) {
+                forRepository { mavenLocal() }
+            }
+            forRepository {
+                maven { setUrl("https://jitpack.io") }
+            }
+            filter {
                 includeGroup("com.github.nyxiereal.glyphmind")
                 includeGroup("com.github.MetrolistGroup.innertubex")
                 includeGroup("com.github.MetrolistGroup.quackjs")
