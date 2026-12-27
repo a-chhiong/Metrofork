@@ -8,7 +8,6 @@
 package com.metrolist.android.ui.screens
 
 import android.app.Activity
-import android.content.Intent
 import android.speech.RecognizerIntent
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -18,15 +17,20 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
@@ -34,14 +38,21 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -73,6 +84,7 @@ import com.metrolist.android.LocalMiniPlayerBottomInset
 import com.metrolist.android.LocalPlayerExpanded
 import com.metrolist.android.LocalPlaylistAdder
 import com.metrolist.android.extensions.findActivity
+import com.metrolist.android.locale.rememberAppLanguageChoices
 import com.metrolist.android.playback.LocalPlayerConnection
 import com.metrolist.android.playback.resolveIncomingPlaybackSong
 import com.metrolist.android.ui.component.SwipeGestureHandler
@@ -83,14 +95,17 @@ import com.metrolist.android.ui.menu.PodcastMenu
 import com.metrolist.android.ui.menu.SongMenu
 import com.metrolist.android.ui.utils.playSong
 import com.metrolist.android.ui.utils.withAlbumSongs
+import com.metrolist.android.utils.buildVoiceSearchIntent
 import com.metrolist.android.utils.copyToClipboard
 import com.metrolist.android.utils.shareText
+import com.metrolist.android.utils.voiceSearchChipLabel
 import com.metrolist.android.viewmodels.SearchViewModel
 import com.metrolist.innertubex.utils.YouTubeUrlParser
 import com.metrolist.shared.api.podcastLoadErrorMessage
 import com.metrolist.shared.generated.resources.Res
 import com.metrolist.shared.generated.resources.album_link
 import com.metrolist.shared.generated.resources.artist_link
+import com.metrolist.shared.generated.resources.cancel
 import com.metrolist.shared.generated.resources.error_occurred
 import com.metrolist.shared.generated.resources.playlist_link
 import com.metrolist.shared.generated.resources.recognize_music
@@ -98,7 +113,9 @@ import com.metrolist.shared.generated.resources.search_history_removal_failed
 import com.metrolist.shared.generated.resources.share_podcast
 import com.metrolist.shared.generated.resources.share_song
 import com.metrolist.shared.generated.resources.unable_to_load_podcast
+import com.metrolist.shared.generated.resources.voice_search_language
 import com.metrolist.shared.generated.resources.voice_search_prompt
+import com.metrolist.shared.generated.resources.voice_search_switch_language
 import com.metrolist.shared.generated.resources.voice_search_unavailable
 import com.metrolist.shared.generated.resources.youtube_music
 import com.metrolist.shared.model.AlbumItem
@@ -133,6 +150,7 @@ import com.metrolist.shared.ui.tv.tvFloatingButton
 import com.metrolist.shared.utils.ShareUrls
 import com.metrolist.shared.utils.parseYouTubeStartPositionMs
 import com.metrolist.shared.utils.parseYouTubeUrl
+import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.jetbrains.compose.resources.getString
@@ -408,22 +426,31 @@ fun SearchScreen(
             }
         }
 
+    val voiceSearchLanguage = Settings.shared.voiceSearchLanguage
+    val voiceSearchSecondaryLanguage = Settings.shared.voiceSearchSecondaryLanguage
+    val voiceSearchLanguageChoices = rememberAppLanguageChoices()
+    var showVoiceLanguageDialog by remember { mutableStateOf(false) }
+
     val launchVoiceSearch = {
         val intent =
-            Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_PROMPT, voiceSearchPromptText)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-                Settings.shared.voiceSearchLanguageTag?.let { language ->
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, language)
-                }
-            }
+            buildVoiceSearchIntent(
+                prompt = voiceSearchPromptText,
+                primaryLanguage = Settings.shared.voiceSearchLanguageTag,
+                additionalLanguages = Settings.shared.voiceSearchAdditionalLanguageTags,
+            )
         if (intent.resolveActivity(context.packageManager) != null) {
             voiceSearchLauncher.launch(intent)
         } else {
             Toast.makeText(context, voiceSearchUnavailableText, Toast.LENGTH_SHORT).show()
         }
     }
+
+    val activeVoiceLanguageChip =
+        voiceSearchChipLabel(voiceSearchLanguage) ?: voiceSearchChipLabel(Locale.getDefault().toLanguageTag())
+    val canSwapVoiceLanguages =
+        voiceSearchSecondaryLanguage.isNotBlank() &&
+            Settings.shared.voiceSearchLanguageTag != null &&
+            !voiceSearchSecondaryLanguage.equals(voiceSearchLanguage, ignoreCase = true)
 
     LaunchedEffect(initialQuery) {
         val queryFromIntent = initialQuery?.trim().orEmpty()
@@ -589,6 +616,28 @@ fun SearchScreen(
                             } else {
                                 { navigator.openRecognition() }
                             },
+                        microphoneLanguageLabel = if (voiceSearchEnabled) activeVoiceLanguageChip else null,
+                        microphoneLanguageContentDescription = stringResource(Res.string.voice_search_switch_language),
+                        onMicrophoneLanguageClick =
+                            if (voiceSearchEnabled) {
+                                {
+                                    if (canSwapVoiceLanguages) {
+                                        val previous = Settings.shared.voiceSearchLanguage
+                                        Settings.shared.voiceSearchLanguage = Settings.shared.voiceSearchSecondaryLanguage
+                                        Settings.shared.voiceSearchSecondaryLanguage = previous
+                                    } else {
+                                        showVoiceLanguageDialog = true
+                                    }
+                                }
+                            } else {
+                                null
+                            },
+                        onMicrophoneLanguageLongClick =
+                            if (voiceSearchEnabled) {
+                                { showVoiceLanguageDialog = true }
+                            } else {
+                                null
+                            },
                         focusRequester = focusRequester,
                         searchBarEndPadding = searchBarEndPadding,
                         modifier = Modifier.fillMaxSize(),
@@ -619,6 +668,41 @@ fun SearchScreen(
                 }
             }
         }
+    }
+
+    if (showVoiceLanguageDialog) {
+        AlertDialog(
+            onDismissRequest = { showVoiceLanguageDialog = false },
+            title = { Text(stringResource(Res.string.voice_search_language)) },
+            text = {
+                LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
+                    items(voiceSearchLanguageChoices, key = { it.id }) { choice ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        Settings.shared.voiceSearchLanguage = choice.id
+                                        showVoiceLanguageDialog = false
+                                    }.padding(vertical = 8.dp),
+                        ) {
+                            RadioButton(
+                                selected = choice.id == voiceSearchLanguage,
+                                onClick = null,
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Text(choice.label)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showVoiceLanguageDialog = false }) {
+                    Text(stringResource(Res.string.cancel))
+                }
+            },
+        )
     }
 
     PopupContent(showSongMenu) { selectedSong ->

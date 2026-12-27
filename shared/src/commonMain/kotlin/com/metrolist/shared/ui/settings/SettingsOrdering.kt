@@ -119,7 +119,7 @@ internal fun List<SettingsGroupRegistration>.prioritized(page: SettingsPageId): 
                 }
 
                 SettingsPageId.CONTENT to "voiceSearch" -> {
-                    listOf("voiceSearchLanguage")
+                    listOf("voiceSearchLanguage", "voiceSearchSecondaryLanguage")
                 }
 
                 SettingsPageId.CONTENT to "filtering" -> {
