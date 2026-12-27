@@ -269,14 +269,33 @@ composeCompiler {
 }
 
 val sentryAuthToken = providers.environmentVariable("SENTRY_AUTH_TOKEN").filter(String::isNotBlank)
+// Without a DSN the app never reports, so its symbols are useless to Sentry.
+val uploadSentryFiles = sentryAuthToken.isPresent && providers.environmentVariable("SENTRY_DSN").orNull?.isNotBlank() == true
 val appVersion = rootProject.extra["metroforkVersionName"] as String
-// Fork releases are stable even though their version carries commit hash build metadata.
-val includeCrashReporting = true
-val bundledLanguageParser =
-    DocumentBuilderFactory
-        .newInstance()
-        .apply { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
-        .newDocumentBuilder()
+// Match the version check in isCrashReportingAvailable. Nightlies never initialize Sentry.
+val includeCrashReporting = '+' !in appVersion
+val bundledLanguageXmlFactory =
+    XMLInputFactory.newInstance().apply {
+        setProperty(XMLInputFactory.SUPPORT_DTD, false)
+        setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false)
+    }
+
+fun catalogHasEntries(catalog: File): Boolean =
+    catalog.inputStream().buffered().use { stream ->
+        val reader = bundledLanguageXmlFactory.createXMLStreamReader(stream)
+        try {
+            while (reader.hasNext()) {
+                if (reader.next() == XMLStreamConstants.START_ELEMENT) {
+                    val name = reader.localName
+                    if (name == "string" || name == "plurals") return true
+                }
+            }
+            false
+        } finally {
+            reader.close()
+        }
+    }
+
 val bundledLanguageTags =
     rootProject
         .file("shared/src/commonMain/composeResources")
@@ -286,8 +305,7 @@ val bundledLanguageTags =
         .filter { it.isDirectory && it.name.startsWith("values-") && it.name != "values-xml" }
         .filter { directory ->
             val catalog = File(directory, "strings.xml").takeIf(File::isFile) ?: return@filter false
-            val root = bundledLanguageParser.parse(catalog).documentElement
-            root.getElementsByTagName("string").length > 0 || root.getElementsByTagName("plurals").length > 0
+            catalogHasEntries(catalog)
         }.map { directory ->
             val qualifier = directory.name.removePrefix("values-")
             val languageTag =
@@ -307,11 +325,11 @@ sentry {
     // The plugin starts telemetry for the whole build when it configures standardRelease.
     telemetry.set(gradle.startParameter.taskNames.none { it.contains("foss", ignoreCase = true) })
     includeProguardMapping.set(true)
-    includeSourceContext.set(sentryAuthToken.isPresent)
-    autoUploadSourceContext.set(sentryAuthToken.isPresent)
-    autoUploadProguardMapping.set(sentryAuthToken.isPresent)
-    uploadNativeSymbols.set(sentryAuthToken.isPresent)
-    autoUploadNativeSymbols.set(sentryAuthToken.isPresent)
+    includeSourceContext.set(uploadSentryFiles)
+    autoUploadSourceContext.set(uploadSentryFiles)
+    autoUploadProguardMapping.set(uploadSentryFiles)
+    uploadNativeSymbols.set(uploadSentryFiles)
+    autoUploadNativeSymbols.set(uploadSentryFiles)
     additionalSourceDirsForSourceContext.set(
         setOf(
             rootProject.file("shared/src/commonMain/kotlin").absolutePath,
@@ -360,7 +378,8 @@ android {
         vectorDrawables.useSupportLibrary = true
 
         buildConfigField("Long", "DISCORD_APP_ID", "1447278780795064401L")
-        buildConfigField("Boolean", "UPDATER_ENABLED", "true")
+        // The primitive type makes this a compile-time constant, so foss builds drop the code it guards.
+        buildConfigField("boolean", "UPDATER_ENABLED", "true")
         buildConfigField("String", "BUNDLED_LANGUAGE_TAGS", "\"${bundledLanguageTags.joinToString(",")}\"")
     }
 
@@ -374,7 +393,7 @@ android {
         // The free build ships without Sentry, the in-app updater or install permissions.
         create("foss") {
             dimension = "store"
-            buildConfigField("Boolean", "UPDATER_ENABLED", "false")
+            buildConfigField("boolean", "UPDATER_ENABLED", "false")
         }
     }
 
@@ -404,6 +423,8 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            // The embedded git revision would make a rebuild from any other commit, even a store text fix, differ.
+            vcsInfo.include = false
             ndk.debugSymbolLevel = "FULL"
             manifestPlaceholders["appLabel"] = "@string/app_name"
             proguardFiles(
@@ -581,8 +602,8 @@ dependencies {
     implementation(libs.androidx.exifinterface)
     implementation(libs.lifecycle.process)
     implementation(libs.androidx.work.runtime)
-    implementation(libs.shizuku.api)
-    implementation(libs.shizuku.provider)
+    "standardImplementation"(libs.shizuku.api)
+    "standardImplementation"(libs.shizuku.provider)
     implementation(libs.material3)
     implementation(libs.androidx.navigation3.ui)
     implementation(libs.androidx.navigation3.runtime)
