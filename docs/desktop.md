@@ -28,6 +28,12 @@ Flatpak grants access to `xdg-run/pipewire-0` for native output and retains `--s
 
 For microcuts, export the playback event log immediately. Output-underrun records describe the buffer and time between writes; they do not identify the cause by themselves.
 
+## Windows audio scheduling
+
+DirectSound loops a two-second ring. Java Sound silences the part that has played from its own thread every 400 ms, and the renderer keeps 300 ms of audio queued ahead. When busier or higher-priority programs keep all of these threads from running, the ring repeats its last two seconds. Metrolist loses the foreground scheduling boost when it is minimized or in the tray, so this shows up there first.
+
+`WindowsAudioScheduling` registers the decoder, the renderer and Java Sound's event thread with the [Multimedia Class Scheduler Service](https://learn.microsoft.com/en-us/windows/win32/procthread/multimedia-class-scheduler-service) as `Audio` tasks, which run above ordinary threads whatever the priority class of the process. If that service is unavailable, the threads get above-normal priority instead. `Thread.setPriority` is not enough, because Native Image ignores it. While playback is wanted, the process also opts out of [power throttling](https://learn.microsoft.com/en-us/windows/win32/procthread/quality-of-service). Pausing returns that decision to Windows. A failed call logs `Windows audio scheduling call failed.` in `app.log`.
+
 ## Linux login
 
 Embedded login requires WebKitGTK. Linux credentials require libsecret, `secret-tool`, `dbus-send` and a running Secret Service. Install these runtime dependencies through your distribution.
@@ -319,6 +325,8 @@ After a crash, restart the app once so the previous-exit diagnostic is written. 
 ### Windows media controls
 
 If Windows media controls do not appear, look for `SystemMediaManager` warnings in `app.log`. They name the Windows call that failed and its error code. Nucleus itself reports nothing.
+
+If the controls appear but their buttons do nothing, enable logging, restart, press a button and look for `SystemMediaManager` in `app.log`. `Windows media controls started` means that the setup calls succeed and the callback was registered in the multithreaded apartment. Each button press that the app handles adds a `Received` line with the command and the play state at that moment. If the line is missing in an exported log and the window still responded, the command did not get through Windows or Nucleus. Windows also drops commands that do not fit the reported state, such as pause while paused, even though it reports them as accepted to the caller.
 
 Windows delivers media commands to the COM apartment of the thread that registered the callback. `SystemMediaManager` registers from a new thread, because on a pooled thread left in a single-threaded apartment Windows accepts the commands and they never arrive.
 
