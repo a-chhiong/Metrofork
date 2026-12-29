@@ -125,6 +125,9 @@ interface PlayerPlatformServices {
 
     val artworkVisible: Flow<Boolean> get() = flowOf(true)
 
+    /** Changes when the user clears the cached clips, because loaded songs may still point at them. */
+    val animatedArtworkCacheGeneration: Flow<Int> get() = flowOf(0)
+
     suspend fun extractArtworkColors(
         songId: String,
         thumbnailUrl: String,
@@ -143,6 +146,7 @@ interface PlayerPlatformServices {
         album: String?,
         durationMs: Long?,
         primaryArtist: String?,
+        videoId: String?,
     ): String?
 
     fun musicVideoCanvasHints(
@@ -388,7 +392,7 @@ class PlayerViewModel(
         val artworkVisible = platform.artworkVisible.stateIn(viewModelScope, SharingStarted.Eagerly, false)
         viewModelScope.launch {
             combine(
-                playerConnection.currentSong.map { it?.id to it?.thumbnail }.distinctUntilChanged(),
+                playerConnection.currentSong.map { it?.id to it?.previewThumbnailUrl }.distinctUntilChanged(),
                 snapshotFlow { Settings.shared.playerBackgroundStyle },
             ) { (id, thumbnail), style ->
                 id to
@@ -409,7 +413,7 @@ class PlayerViewModel(
                         .asSequence()
                         .drop(queue.currentIndex + 1)
                         .take(QUEUE_PRELOAD_COUNT)
-                        .mapNotNull { it.song.thumbnail }
+                        .mapNotNull { it.song.previewThumbnailUrl }
                         .toList()
                 } else {
                     emptyList()
@@ -501,7 +505,8 @@ class PlayerViewModel(
                     )
                 },
                 PlaybackNetworkStateStore.state,
-            ) { options, network -> options + Settings.shared.isAnimatedArtworkAllowedOnNetwork(network) },
+                platform.animatedArtworkCacheGeneration,
+            ) { options, network, generation -> options + Settings.shared.isAnimatedArtworkAllowedOnNetwork(network) + generation },
         ) { queue, current, repeat, visible, options ->
             if (preloadOptions != options) {
                 canvasPreloader.clear()
@@ -614,7 +619,8 @@ class PlayerViewModel(
                 )
             },
             PlaybackNetworkStateStore.state,
-        ) { options, network -> options to Settings.shared.isAnimatedArtworkAllowedOnNetwork(network) }
+            platform.animatedArtworkCacheGeneration,
+        ) { options, network, generation -> (options + generation) to Settings.shared.isAnimatedArtworkAllowedOnNetwork(network) }
             .distinctUntilChanged()
             .onEach { (_, allowed) ->
                 val current = _uiState.value.currentSong ?: return@onEach
@@ -632,6 +638,8 @@ class PlayerViewModel(
                                 pendingCanvasSources = emptySet(),
                             ),
                     )
+                // The preloader may have remembered the song with its old URLs just before this reset.
+                canvasPreloader.forget(current.id)
                 if (Settings.shared.isAnimatedArtworkOrCanvasEnabled && allowed) {
                     playerConnection.currentSong.value?.let(::fetchAnimatedCover)
                     playerConnection.currentSong.value?.let(::fetchMusicVideoCanvas)
@@ -720,6 +728,26 @@ class PlayerViewModel(
         }
     }
 
+    fun setCanvasHidden(
+        songId: String,
+        hidden: Boolean,
+    ) {
+        Settings.shared.setCanvasHidden(songId, hidden)
+        if (hidden) return
+        // Lookups skip hidden canvases, so the song may not have one loaded yet.
+        canvasPreloader.forget(songId)
+        val current = _uiState.value.currentSong?.takeIf { it.id == songId } ?: return
+        val song = playerConnection.currentSong.value?.takeIf { it.id == songId } ?: return
+        if (current.spotifyAnimatedCoverUrl == null) {
+            animatedCoverFetch.invalidate()
+            fetchAnimatedCover(song)
+        }
+        if (current.musicVideoCanvas == null) {
+            musicVideoCanvasFetch.invalidate()
+            fetchMusicVideoCanvas(song)
+        }
+    }
+
     private fun invalidateAnimatedCoverRequest(songId: String) {
         if (_uiState.value.currentSong?.id != songId) return
         animatedCoverFetch.invalidate()
@@ -803,7 +831,7 @@ class PlayerViewModel(
         preload: Boolean = false,
         refresh: Boolean = false,
     ): MusicVideoCanvas? {
-        if (!Settings.shared.isCanvasEnabled ||
+        if (!Settings.shared.isCanvasEnabledFor(song.id) ||
             !Settings.shared.isAnimatedArtworkAllowedOnNetwork() ||
             !Settings.shared.musicVideoPlaybackEnabled ||
             CanvasContentSource.YOUTUBE_MUSIC_VIDEO !in CanvasContentSource.parseEnabled(Settings.shared.canvasEnabledSources)
@@ -872,7 +900,7 @@ class PlayerViewModel(
         keepAppleCover: Boolean = false,
     ) {
         if (!canvasVisible.value || !Settings.shared.isAnimatedArtworkAllowedOnNetwork()) return
-        val enabledSources = activeCanvasSources().let { if (keepAppleCover) it - CanvasContentSource.APPLE_MUSIC else it }
+        val enabledSources = activeCanvasSources(song.id).let { if (keepAppleCover) it - CanvasContentSource.APPLE_MUSIC else it }
         if (CanvasContentSource.SPOTIFY_CANVAS !in enabledSources && CanvasContentSource.APPLE_MUSIC !in enabledSources) return
         val artist = song.artists.joinToString(", ") { it.name }
         if (artist.isBlank()) return
@@ -938,14 +966,14 @@ class PlayerViewModel(
             }
     }
 
-    private fun activeCanvasSources(): Set<CanvasContentSource> =
+    private fun activeCanvasSources(songId: String): Set<CanvasContentSource> =
         CanvasContentSource.parseEnabled(Settings.shared.canvasEnabledSources).filterTo(mutableSetOf()) {
-            it.isEnabled(Settings.shared.isCanvasEnabled, Settings.shared.enableAnimatedCovers)
+            it.isEnabled(Settings.shared.isCanvasEnabledFor(songId), Settings.shared.enableAnimatedCovers)
         }
 
     private suspend fun loadAnimatedCovers(
         song: SongItem,
-        enabledSources: Set<CanvasContentSource> = activeCanvasSources(),
+        enabledSources: Set<CanvasContentSource> = activeCanvasSources(song.id),
         onResult: (CanvasContentSource, String?, String?) -> Unit = { _, _, _ -> },
     ): AnimatedCovers {
         if (!Settings.shared.isAnimatedArtworkAllowedOnNetwork()) return AnimatedCovers()
@@ -970,6 +998,7 @@ class PlayerViewModel(
                                     album = song.album?.name,
                                     durationMs = song.duration.toDurationMillis(),
                                     primaryArtist = song.artists.firstOrNull()?.name,
+                                    videoId = songId.takeUnless { song.isLocal || song.isUploaded },
                                 )
                         }
                     }
@@ -1103,7 +1132,7 @@ class PlayerViewModel(
             gradientColorsCache[thumbnailUrl] = colors
             while (gradientColorsCache.size > 32) gradientColorsCache.remove(gradientColorsCache.keys.first())
         }
-        if (playerConnection.currentSong.value?.let { it.id == songId && it.thumbnail == thumbnailUrl } != true) return
+        if (playerConnection.currentSong.value?.let { it.id == songId && it.previewThumbnailUrl == thumbnailUrl } != true) return
         _uiState.value =
             _uiState.value.copy(
                 dominantColor = colors?.dominant ?: DefaultThemeColor,
@@ -2284,7 +2313,7 @@ class PlayerViewModel(
                 id = id,
                 title = title,
                 artists = artists.joinToString(", ") { it.name }.ifBlank { getString(Res.string.unknown) },
-                thumbnail = thumbnail,
+                thumbnail = previewThumbnailUrl,
                 duration = duration.toDurationMillis(),
                 isExplicit = isExplicit,
                 isLiked = false,

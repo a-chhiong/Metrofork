@@ -138,6 +138,7 @@ import com.metrolist.shared.generated.resources.previous
 import com.metrolist.shared.generated.resources.queue
 import com.metrolist.shared.generated.resources.repeat
 import com.metrolist.shared.generated.resources.share
+import com.metrolist.shared.generated.resources.show_canvas
 import com.metrolist.shared.generated.resources.sleep_timer
 import com.metrolist.shared.generated.resources.small_album_art
 import com.metrolist.shared.generated.resources.song
@@ -264,6 +265,7 @@ internal fun TabletPlayerContent(
     showVideoButton: Boolean,
     isVideoModeActive: Boolean,
     isVideoModeResolving: Boolean,
+    onShowCanvas: (() -> Unit)? = null,
 ) {
     val repeatMode = uiState.repeatMode
     val isShuffleOn = uiState.isShuffleOn
@@ -501,8 +503,8 @@ internal fun TabletPlayerContent(
                                             .artworkSeekGestures(
                                                 seekEnabled = !isListenTogetherGuest,
                                                 stepMs = artworkSeekStepMs,
-                                                onTap = null,
-                                                tapLabel = null,
+                                                onTap = onShowCanvas,
+                                                tapLabel = onShowCanvas?.let { stringResource(Res.string.show_canvas) },
                                                 progressive = Settings.shared.seekExtraSeconds,
                                                 onSeek = onArtworkSeek,
                                             ),
@@ -990,6 +992,7 @@ internal fun LandscapePlayerContent(
     showVideoButton: Boolean = false,
     isVideoModeActive: Boolean = false,
     isVideoModeResolving: Boolean = false,
+    onShowCanvas: (() -> Unit)? = null,
     usesFullscreenThumbnail: Boolean = false,
     usesCanvasThumbnail: Boolean = false,
     fullscreenSwipeState: FullscreenArtworkSwipeState? = null,
@@ -1505,8 +1508,8 @@ internal fun LandscapePlayerContent(
                                         ).artworkSeekGestures(
                                             seekEnabled = !isListenTogetherGuest,
                                             stepMs = artworkSeekStepMs,
-                                            onTap = null,
-                                            tapLabel = null,
+                                            onTap = onShowCanvas,
+                                            tapLabel = onShowCanvas?.let { stringResource(Res.string.show_canvas) },
                                             progressive = Settings.shared.seekExtraSeconds,
                                             onSeek = onArtworkSeek,
                                         ),
@@ -1531,7 +1534,7 @@ internal fun LandscapePlayerContent(
                                                 AsyncImage(
                                                     url = it,
                                                     contentDescription = null,
-                                                    contentScale = ContentScale.Crop,
+                                                    contentScale = PlayerArtworkCrop,
                                                     modifier = artworkModifier.fillMaxSize(),
                                                 )
                                             }
@@ -1599,7 +1602,7 @@ internal fun LandscapePlayerContent(
                             progress = artworkCrossfadeProgress,
                             contentDescription = stringResource(Res.string.album_art),
                             modifier = Modifier.fillMaxSize(),
-                            contentScale = ContentScale.Crop,
+                            contentScale = PlayerArtworkCrop,
                         )
                     }
                     Box(

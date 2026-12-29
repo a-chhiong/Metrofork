@@ -10,13 +10,19 @@ Apple Music animated covers match versioned tracks against their full catalog ti
 
 Spotify Canvas searches in the selected content language because Spotify localizes artist names and search results. It tries tracks from the requested album first, then other releases that pass the same title, artist and duration checks. This lets an EP or album track use a Canvas available on its single. Each Spotify track ID is queried at most once per lookup.
 
+If no track matches in that language, the lookup requests the English metadata of the same video ID through a signed-out session and searches Spotify in English. YouTube Music publishes translated titles only in English, and each service translates different artist names, so the names can differ in the user's language. The English names only find a match: the artist, title and duration checks still apply, and the app never shows them. Version words such as "live" or "instrumental" must be the same on both sides.
+
+Only a complete lookup counts as a miss. Timeouts, rate limits and server errors are not remembered. "Clear animated artwork cache" also forgets lookup results and makes the player drop URLs of deleted clips.
+
 Desktop tries enabled Spotify Canvas and Apple Music providers in the configured source order and stops at the first result. A miss or provider failure starts the next lookup; cancellation stops the request. This avoids unused fallback requests on a preferred-provider hit, while misses wait for the preferred lookup before trying the fallback. Desktop asks Apple Music for the square result without resolving a separate tall variant. Existing complete Apple cache entries remain reusable; square-only results use separate cache keys so they cannot suppress tall artwork for other callers. Android keeps its existing lookup flow and square/tall resolution.
+
+Tapping the small cover beside the title in the portrait player hides the canvas for that song and shows the large cover. Tapping the large cover brings the canvas back. The choice is saved per song in `hiddenCanvasSongIdsJson`. Canvas lookups and preloads skip hidden songs, while Apple Music animated covers still play when enabled.
 
 During a Mix blend the shared player hides the animated cover and closes its decoder. The two cookies only redraw while they move, at the start and the end of the blend.
 
 Artwork lookups reject title, artist or album fields longer than 4,096 characters before normalization. Album suffix parsing is iterative and does not use recursive regular-expression matching.
 
-In portrait full-screen mode, every static cover uses artwork bleed. Covers wider than tall, such as video thumbnails, are cropped to a centered square first. Zero-width or zero-height viewports skip artwork rendering until both dimensions are positive.
+In the Full screen style, the player crops wide still images to a centered square before filling the artwork pane. This keeps black side bars out of landscape and wide desktop layouts. Swipe previews and crossfades use the same video thumbnail as the current track. Portrait covers use artwork bleed and skip rendering until both viewport dimensions are positive.
 
 Fullscreen continuation buffers use at most 1080 pixels on their longest side, including the cover used to generate them. The original artwork draws at display resolution; the cache retains only the continuation bitmaps. Blur generation is serialized across crossfading covers to bound temporary allocations during track changes.
 

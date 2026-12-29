@@ -238,7 +238,6 @@ import com.metrolist.shared.settings.recoverDesktopCredentials
 import com.metrolist.shared.settings.refreshRecoveredDesktopCredentials
 import com.metrolist.shared.state.GlobalInnerTube
 import com.metrolist.shared.state.GlobalYouTube
-import com.metrolist.shared.state.GlobalYouTubeRepository
 import com.metrolist.shared.state.SongLikeState
 import com.metrolist.shared.state.SongMetadataState
 import com.metrolist.shared.state.applyContentRegion
@@ -488,16 +487,8 @@ private fun DesktopWindowScope.AppContent(
                         UiState.showSignIn = false
                         UiState.showSwitchChannel = false
                     },
-                    onAuthDataExtracted = { cookie, visitorData, dataSyncId, authUser ->
-                        AuthState.updateAuth(
-                            cookie,
-                            visitorData,
-                            dataSyncId,
-                            authUser,
-                            accountInfo = GlobalYouTubeRepository.instance.lastAccountInfo,
-                        )
-                        UiState.showSignIn = false
-                        UiState.showSwitchChannel = false
+                    onCredentialsSaved = {
+                        AuthState.onCredentialsSaved()
                         UiState.appRefreshKey++
                     },
                     onUseTokenLogin = {
@@ -1337,10 +1328,10 @@ private fun runDesktopApp(args: Array<String>) {
 
         AuthState.loadSession()
         PlayerState.onDependenciesReady()
-        if (!settings.credentialsPending || (!isLinux && !OsUtil.isMac)) {
+        if (!settings.credentialsPending) {
             PlayerState.onSessionReady()
         }
-        if (isLinux || OsUtil.isMac) {
+        if (isLinux || settings.credentialsPending) {
             applicationScope.launch(Dispatchers.IO) {
                 var retryDelayMs = 1_000L
                 while (true) {

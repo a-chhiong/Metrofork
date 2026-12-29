@@ -81,6 +81,7 @@ internal fun List<SettingsGroupRegistration>.prioritized(page: SettingsPageId): 
                 SettingsPageId.PLAYER to "audio" -> {
                     listOf(
                         "audioQuality",
+                        "musicVideoQuality",
                         "audioOutputDevice",
                         "seekDuration",
                         "seekExtraSeconds",
@@ -185,7 +186,6 @@ internal fun List<SettingsGroupRegistration>.prioritized(page: SettingsPageId): 
                         "showPlayerCollapseButton",
                         "musicVideoPlaybackEnabled",
                         "showPlayerVideoButton",
-                        "musicVideoQuality",
                     )
                 }
 

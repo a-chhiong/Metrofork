@@ -24,6 +24,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import com.metrolist.shared.generated.resources.*
 import com.metrolist.shared.settings.AiSlopBlocklist
 import com.metrolist.shared.settings.BlockedContent
+import com.metrolist.shared.settings.OfflineMode
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.settings.SongShareLink
 import com.metrolist.shared.settings.updateDefaultOpenTab
