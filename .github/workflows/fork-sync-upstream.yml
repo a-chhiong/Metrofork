@@ -117,8 +117,8 @@ jobs:
           git push origin main
           git push origin --delete sync/upstream-failed 2>/dev/null || true
 
-      - name: Trigger Android release
+      - name: Integrate release branch
         if: steps.merge.outputs.updated == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run fork-release.yml --repo "$GITHUB_REPOSITORY" --ref main -f rebuild_existing=true
+        run: gh workflow run fork-integrate-release.yml --repo "$GITHUB_REPOSITORY" --ref main

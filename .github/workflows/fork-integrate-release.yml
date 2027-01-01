@@ -1,0 +1,101 @@
+name: Integrate fork release branch
+
+on:
+  push:
+    branches:
+      - voice-search-multi-lang
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: fork-release-integration
+  cancel-in-progress: false
+
+jobs:
+  integrate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out fork main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          fetch-depth: 0
+          submodules: recursive
+          # Needs a fine-grained token with Contents and Workflows write access.
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+
+      - name: Merge main and voice-search-multi-lang into release
+        id: merge
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          git fetch origin voice-search-multi-lang
+          git fetch origin release || true
+          previous=""
+          if git rev-parse --verify --quiet origin/release >/dev/null; then
+            previous="$(git rev-parse origin/release)"
+            base="$(git rev-parse origin/release)"
+          else
+            base="$(git rev-parse origin/voice-search-multi-lang)"
+          fi
+          git checkout -B release "$base"
+          git merge --no-edit origin/main
+          git merge --no-edit origin/voice-search-multi-lang
+          if [ "$(git rev-parse HEAD)" = "$previous" ]; then
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "updated=true" >> "$GITHUB_OUTPUT"
+
+      - name: Validate Compose resources
+        if: steps.merge.outputs.updated == 'true'
+        run: python3 scripts/check_compose_resource_escapes.py
+
+      - name: Prepare CI Gradle
+        if: steps.merge.outputs.updated == 'true'
+        uses: ./.github/actions/prepare-ci-gradle
+        with:
+          cache-scope: fork-android-debug
+          persist-configuration-cache: 'false'
+
+      - name: Set up Android SDK
+        if: steps.merge.outputs.updated == 'true'
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          accept-android-sdk-licenses: false
+          packages: ''
+
+      - name: Install Android SDK packages
+        if: steps.merge.outputs.updated == 'true'
+        shell: bash
+        run: android --sdk="$ANDROID_HOME" --no-metrics sdk install platform-tools < <(yes)
+
+      - name: Verify Android compilation
+        if: steps.merge.outputs.updated == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew \
+            :shared:compileAndroidMain \
+            :androidApp:compileStandardDebugKotlin \
+            --no-daemon \
+            --no-configuration-cache \
+            --max-workers="$(nproc)" \
+            "-Dorg.gradle.jvmargs=-Xmx8g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC -Dfile.encoding=UTF-8"
+
+      - name: Push verified release branch
+        if: steps.merge.outputs.updated == 'true'
+        run: git push origin HEAD:release
+
+      - name: Trigger Android release
+        if: steps.merge.outputs.updated == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run fork-release.yml --repo "$GITHUB_REPOSITORY" --ref release -f rebuild_existing=true
