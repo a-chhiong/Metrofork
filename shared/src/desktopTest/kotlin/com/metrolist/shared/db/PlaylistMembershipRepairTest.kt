@@ -1,6 +1,7 @@
 package com.metrolist.shared.db
 
 import com.metrolist.innertubex.InnerTube
+import com.metrolist.shared.api.MissingBrowseContinuationException
 import com.metrolist.shared.api.PlaylistNotFoundException
 import com.metrolist.shared.api.YouTubeRepository
 import com.metrolist.shared.auth.YouTubeSyncState
@@ -10,6 +11,7 @@ import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.playlist.LibraryDeletionTracker
 import com.metrolist.shared.playlist.appendPlaylistSongs
 import com.metrolist.shared.settings.Settings
+import com.metrolist.shared.state.loadLikedSongPages
 import com.metrolist.shared.storage.DownloadedPlaylists
 import com.metrolist.shared.youtube.playback.PlaybackNetworkState
 import com.metrolist.shared.youtube.playback.PlaybackNetworkStateStore
@@ -48,6 +50,10 @@ class PlaylistMembershipRepairTest {
     private lateinit var repository: YouTubeRepository
     private lateinit var previousNetwork: PlaybackNetworkState
     private val requests = mutableListOf<String>()
+    private var missingPages = 0
+    private var secondSongId = "song"
+    private var relatedCursor = ""
+    private var inlineCursors = false
     private var failContinuation = false
     private var missingHeaders = emptySet<String>()
     private var notFound = emptySet<String>()
@@ -72,14 +78,30 @@ class PlaylistMembershipRepairTest {
                     requests += key
                     beforeResponse(key)
                     val body =
-                        if (key in missingHeaders) {
-                            "{}"
+                        if (continuation == "related") {
+                            """{"responseContext":{},"trackingParams":"fixture"}"""
+                        } else if (continuation != null && missingPages > 0) {
+                            missingPages--
+                            """{"responseContext":{},"trackingParams":"fixture","microformat":{}}"""
+                        } else if (key in missingHeaders) {
+                            """{"microformat":{"microformatDataRenderer":{"title":"Playlist"}}}"""
+                        } else if (inlineCursors && key == "VLLM") {
+                            """{"contents":{"sectionListRenderer":{"contents":[
+                                {"musicPlaylistShelfRenderer":{"contents":[${row("first")},${cursor("next")}]}},
+                                ${cursor("related")}
+                            ]}}}"""
+                        } else if (inlineCursors && continuation == "next") {
+                            """{"continuationContents":{"musicPlaylistShelfContinuation":{"contents":[
+                                ${row("second", "other")},${cursor("last")}
+                            ]}}}"""
+                        } else if (continuation == "last") {
+                            """{"continuationContents":{"musicPlaylistShelfContinuation":{"contents":[${row("third", "last")}]}}}"""
                         } else if (continuation == null) {
                             """{"header":{"musicDetailHeaderRenderer":{"title":{"simpleText":"Playlist"}}},"contents":{"sectionListRenderer":{"contents":[{"musicPlaylistShelfRenderer":{"contents":[${row(
                                 "first",
-                            )}],"continuations":[{"nextContinuationData":{"continuation":"next"}}]}}]}}}"""
+                            )}],"continuations":[{"nextContinuationData":{"continuation":"next"}}]}}]$relatedCursor}}}"""
                         } else {
-                            """{"continuationContents":{"musicPlaylistShelfContinuation":{"contents":[${row("second")}]}}}"""
+                            """{"continuationContents":{"musicPlaylistShelfContinuation":{"contents":[${row("second", secondSongId)}]}}}"""
                         }
                     respond(
                         body,
@@ -266,6 +288,68 @@ class PlaylistMembershipRepairTest {
                     .first()
                     .map { it.map },
             )
+        }
+
+    @Test
+    fun likedSongsResumeAtTheMissingPageAndRejectAnIncompleteList() =
+        runBlocking<Unit> {
+            secondSongId = "other"
+            missingPages = 3
+            // The first page becomes unavailable once YouTube issues the continuation.
+            beforeResponse = { if (it == "next") missingHeaders = setOf("VLLM") }
+            val songs = loadLikedSongPages(repository) {}
+            assertEquals(listOf("song", "other"), songs?.map(SongItem::id))
+
+            beforeResponse = {}
+            missingHeaders = emptySet()
+            missingPages = 10
+            assertFailsWith<MissingBrowseContinuationException> { loadLikedSongPages(repository) {} }
+        }
+
+    @Test
+    fun metadataOnlyPagesCannotReplaceCompleteMembership() =
+        runBlocking {
+            val item = PlaylistItem("PLpaged", "Paged", null, songCount = "2")
+            database.syncRemotePlaylists(listOf(item))
+            val id = database.dao().findPlaylistEntity(item.id)!!.id
+            missingPages = 2
+            database.repairRemotePlaylistMembership(repository, listOf(item)) { true }
+            assertEquals(2, database.dao().localPlaylistSongCount(id))
+
+            missingHeaders = setOf("VLPLpaged")
+            assertFailsWith<IllegalStateException> { database.refreshStoredPlaylist(repository, id) }
+            assertEquals(2, database.dao().localPlaylistSongCount(id))
+
+            missingHeaders = emptySet()
+            missingPages = 10
+            val changed = item.copy(songCount = "3")
+            database.syncRemotePlaylists(listOf(changed))
+            database.repairRemotePlaylistMembership(repository, listOf(changed)) { true }
+            assertEquals(2, database.dao().localPlaylistSongCount(id))
+            assertTrue("playlist-membership" in YouTubeSyncState.failures.value)
+        }
+
+    @Test
+    fun emptyRelatedContentDoesNotFailPlaylistReads() =
+        runBlocking<Unit> {
+            relatedCursor = ""","continuations":[{"nextContinuationData":{"continuation":"related"}}]"""
+            assertEquals(setOf("song"), repository.playlistSongIds("PLrelated", allowOfflineFallback = false))
+            assertFalse(repository.playlistContainsSong("PLrelated", "absent", allowOfflineFallback = false))
+
+            missingPages = 10
+            assertFailsWith<IllegalStateException> {
+                repository.playlistSongIds("PLrelated", allowOfflineFallback = false, refresh = true)
+            }
+        }
+
+    @Test
+    fun likedSongsContinuePastAnEmptyInlineRelatedSection() =
+        runBlocking<Unit> {
+            inlineCursors = true
+            assertEquals(listOf("song", "other", "last"), loadLikedSongPages(repository) {}?.map(SongItem::id))
+
+            beforeResponse = { if (it == "last") missingPages = 1 }
+            assertFailsWith<MissingBrowseContinuationException> { loadLikedSongPages(repository) {} }
         }
 
     @Test
@@ -568,6 +652,12 @@ class PlaylistMembershipRepairTest {
 
     private fun song() = SongItem("song", "Song", null, emptyList(), null, playlistSetVideoId = "first")
 
-    private fun row(occurrence: String) =
-        """{"musicResponsiveListItemRenderer":{"flexColumns":[{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Song"}]}}}],"playlistItemData":{"videoId":"song","playlistSetVideoId":"$occurrence"}}}"""
+    private fun cursor(token: String) =
+        """{"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"$token"}}}}"""
+
+    private fun row(
+        occurrence: String,
+        videoId: String = "song",
+    ) =
+        """{"musicResponsiveListItemRenderer":{"flexColumns":[{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Song"}]}}}],"playlistItemData":{"videoId":"$videoId","playlistSetVideoId":"$occurrence"}}}"""
 }

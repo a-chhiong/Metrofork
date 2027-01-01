@@ -10,11 +10,15 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.Snapshot
 import com.metrolist.innertubex.InnerTube
+import com.metrolist.innertubex.InnerTubeHttpException
+import com.metrolist.shared.api.MissingBrowseContinuationException
 import com.metrolist.shared.api.PlaylistPage
 import com.metrolist.shared.api.SongVote
 import com.metrolist.shared.api.YouTubeRepository
 import com.metrolist.shared.auth.YouTubeSyncState
 import com.metrolist.shared.auth.isDelegatedSessionLookupPending
+import com.metrolist.shared.auth.isDelegationInstallationOf
+import com.metrolist.shared.auth.isVisitorPublicationOf
 import com.metrolist.shared.auth.requestDelegatedSessionResolution
 import com.metrolist.shared.auth.supportedYouTubeAuthCredential
 import com.metrolist.shared.db.MusicDatabase
@@ -29,6 +33,7 @@ import com.metrolist.shared.settings.ContentUndoPage
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.viewmodels.LIBRARY_REFRESH_TTL_MILLIS
 import com.metrolist.shared.youtube.logging.YtLogger
+import com.metrolist.shared.youtube.playback.PlaybackNetworkStateStore
 import kotlinx.atomicfu.atomic
 import kotlinx.atomicfu.locks.ReentrantLock
 import kotlinx.atomicfu.locks.SynchronizedObject
@@ -38,10 +43,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -49,14 +56,21 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.distinctUntilChangedBy
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.io.IOException
 import kotlinx.serialization.json.Json
 import kotlin.time.Clock
 
@@ -168,6 +182,39 @@ object SongLikeState {
         }
     }
 
+    init {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            PlaybackNetworkStateStore.state
+                .map { it.connected }
+                .distinctUntilChanged()
+                .drop(1)
+                .collect { connected ->
+                    if (!connected || Settings.shared.credentialsPending || Settings.shared.innerTubeCookie.isBlank()) return@collect
+                    // A saved personal identity may still need publishing to the live session.
+                    requestDelegatedSessionResolution(onReconnect = true)
+                    if (!isDelegatedSessionLookupPending() && pendingVotes().isNotEmpty()) syncPendingVotesAsync()
+                }
+        }
+        scope.launch {
+            // A read can fail after reconnect. Retry once per connection, even if the user acknowledges the warning.
+            combine(PlaybackNetworkStateStore.state, YouTubeSyncState.failures) { network, failures ->
+                if (network.connected) failures["likes"] else null
+            }.distinctUntilChangedBy { it?.id }.collectLatest { failure ->
+                if (failure == null) return@collectLatest
+                // Wait for the failed read to release its job so the retry cannot join it.
+                isRefreshing.first { !it }
+                scope.launch {
+                    if (PlaybackNetworkStateStore.current.connected && YouTubeSyncState.failures.value["likes"]?.id === failure.id &&
+                        !Settings.shared.credentialsPending && !isDelegatedSessionLookupPending()
+                    ) {
+                        // The recorded failure can predate channel discovery. Start a new read for the live session.
+                        refreshLikesFromRemote(force = true)
+                    }
+                }
+            }
+        }
+    }
+
     fun initialize() = Unit
 
     suspend fun recoverDatabaseLikes(database: MusicDatabase) {
@@ -217,7 +264,12 @@ object SongLikeState {
         }
 
     // Mix takes a song with a queue source for one added from outside the playlist.
-    private fun SongItem.withoutQueueOrigin() = copy(originalQueueItemId = null, queuePlaylist = null, queueSourceTitle = null)
+    private fun SongItem.withoutQueueOrigin() =
+        if (originalQueueItemId == null && queuePlaylist == null && queueSourceTitle == null) {
+            this
+        } else {
+            copy(originalQueueItemId = null, queuePlaylist = null, queueSourceTitle = null)
+        }
 
     private fun loadLikedSongs(): List<SongItem> {
         val jsonString = Settings.shared.likedSongsJson
@@ -709,15 +761,17 @@ object SongLikeState {
             true
         }
 
+    private fun isCurrentLikesSession(session: InnerTube.SessionSnapshot): Boolean {
+        val current = GlobalInnerTube.instance.sessionSnapshot()
+        return current == session || current.isVisitorPublicationOf(session)
+    }
+
     suspend fun refreshLikesFromRemote(
         force: Boolean = true,
         nowMs: () -> Long = { Clock.System.now().toEpochMilliseconds() },
         loadSongs: suspend (onProgress: (List<SongItem>) -> Unit) -> List<SongItem>? = { onProgress ->
             if (GlobalYouTubeRepository.instance.isYouTubeHistoryAvailable()) {
-                loadLikedSongPages(
-                    GlobalYouTubeRepository.instance.getPlaylistPages("VLLM", applyContentFilters = false),
-                    onProgress,
-                )
+                loadLikedSongPages(GlobalYouTubeRepository.instance, onProgress)
             } else {
                 null
             }
@@ -737,7 +791,7 @@ object SongLikeState {
                     ) {
                         return false
                     }
-                    if (account != requestAccount || GlobalInnerTube.instance.sessionSnapshot() != requestSession) return false
+                    if (account != requestAccount || !isCurrentLikesSession(requestSession)) return false
                     val fresh =
                         successfulRefresh?.let {
                             !force && it.session == requestSession && it.account == account &&
@@ -783,7 +837,7 @@ object SongLikeState {
                                         remoteSyncGate.withLock {
                                             activateOrderAccount()
                                             if (remoteSyncGeneration.isCurrent(refresh.generation) &&
-                                                GlobalInnerTube.instance.sessionSnapshot() == requestSession &&
+                                                isCurrentLikesSession(requestSession) &&
                                                 refresh.localSnapshot.isEmpty()
                                             ) {
                                                 val pending = pendingVotes()
@@ -804,7 +858,7 @@ object SongLikeState {
                             remoteSyncGate.withLock {
                                 currentCoroutineContext().ensureActive()
                                 val applied =
-                                    GlobalInnerTube.instance.sessionSnapshot() == requestSession &&
+                                    isCurrentLikesSession(requestSession) &&
                                         applyRemoteRefresh(
                                             refresh.generation,
                                             remoteSongs.filterNot { it.id in refresh.removedIds },
@@ -812,14 +866,14 @@ object SongLikeState {
                                         )
                                 if (applied && voteRevision.value == refresh.voteRevision && pendingVotes().isEmpty()) {
                                     successfulRefresh = SuccessfulRefresh(requestSession, refresh.account, nowMs())
-                                    YouTubeSyncState.succeeded("likes")
                                 }
+                                if (applied) YouTubeSyncState.succeeded("likes")
                                 applied
                             }
                         } catch (e: CancellationException) {
                             throw e
-                        } catch (_: Exception) {
-                            YtLogger.w(TAG, "Unable to refresh liked songs")
+                        } catch (error: Exception) {
+                            YtLogger.w(TAG, "Unable to refresh liked songs type=${error::class.simpleName}")
                             notifySyncFailure("likes", requestSession)
                             false
                         }
@@ -851,7 +905,7 @@ object SongLikeState {
         return remoteSyncGate.withLock {
             likedSongs.value.takeIf {
                 remoteSyncGeneration.isCurrent(refresh.generation) && currentOrderAccount() == refresh.account &&
-                    GlobalInnerTube.instance.sessionSnapshot() == refresh.session
+                    isCurrentLikesSession(refresh.session)
             }
         }
     }
@@ -1003,9 +1057,11 @@ object SongLikeState {
         if (votes.isEmpty() || voteRevision.value != revision || currentOrderAccount().startsWith(OFFLINE_ACCOUNT)) return@withLock
         val previousDislikedSongIds = dislikedSongIds.value
         val pending = pendingVotes().toMutableMap()
+        val removedLikes = mutableSetOf<String>()
         votes.forEach { (id, vote) ->
             if (pending[id] != null && pending[id] != vote) return@forEach
             if (pending[id] == SongVote.DISLIKE) pending.remove(id)
+            if (vote != SongVote.LIKE && id in likedSongIds.value) removedLikes += id
             when (vote) {
                 SongVote.DISLIKE -> {
                     updateDislikedSongIds { it + id }
@@ -1013,21 +1069,18 @@ object SongLikeState {
                         (_likedSongsFlow.value.firstOrNull { it.id == id } ?: dislikedSongs[id])
                             ?.let(BlockedContent::rememberDislikedSong)
                     }
-                    updateLikedSongs(_likedSongsFlow.value.filterNot { it.id == id })
                 }
 
-                SongVote.INDIFFERENT -> {
-                    removeDislike(id, sync = false)
-                    updateLikedSongs(_likedSongsFlow.value.filterNot { it.id == id })
-                }
-
-                SongVote.LIKE -> {
+                SongVote.INDIFFERENT, SongVote.LIKE -> {
                     removeDislike(id, sync = false)
                 }
             }
         }
+        if (removedLikes.isNotEmpty()) {
+            updateLikedSongs(_likedSongsFlow.value.filterNot { it.id in removedLikes })
+            saveLikedSongs()
+        }
         savePendingVotes(pending)
-        saveLikedSongs()
         saveDislikedSongIds()
         if (dislikedSongIds.value != previousDislikedSongIds) BlockedContent.contentFiltersChanged()
     }
@@ -1037,6 +1090,7 @@ object SongLikeState {
 
     private fun savePendingVotes(votes: Map<String, SongVote>) {
         Settings.shared.pendingSongVotesJson = Json.encodeToString(votes)
+        if (votes.isEmpty()) YouTubeSyncState.succeeded("votes")
     }
 
     private fun syncLike(
@@ -1086,10 +1140,12 @@ object SongLikeState {
         operation: String,
         session: InnerTube.SessionSnapshot,
     ) {
-        if (GlobalInnerTube.instance.sessionSnapshot() != session || !GlobalInnerTube.instance.hasSapCookieAuth(session)) return
+        if (!isCurrentLikesSession(session) || !GlobalInnerTube.instance.hasSapCookieAuth(session)) return
         YouTubeSyncState.failed(operation) {
-            if (GlobalInnerTube.instance.sessionSnapshot() == session) {
-                if (operation == "votes") syncPendingVotes() else refreshLikesFromRemote(force = true)
+            if (operation == "votes") {
+                if (isCurrentLikesSession(session)) syncPendingVotes()
+            } else if (isCurrentLikesSession(session) || GlobalInnerTube.instance.sessionSnapshot().isDelegationInstallationOf(session)) {
+                refreshLikesFromRemote(force = true)
             }
         }
     }
@@ -1117,6 +1173,7 @@ object SongLikeState {
 
     internal suspend fun syncPendingVotes(repository: YouTubeRepository = GlobalYouTubeRepository.instance) =
         voteSyncMutex.withLock {
+            if (!PlaybackNetworkStateStore.current.connected) return@withLock
             val (account, pending) =
                 remoteSyncGate.withLock {
                     activateOrderAccount()
@@ -1132,7 +1189,7 @@ object SongLikeState {
             val requestSession = voteSession(repository, account) ?: return@withLock
             var allSucceeded = true
             pending.forEach { (id, vote) ->
-                if (voteSession(repository, account) != requestSession) return@withLock
+                if (!PlaybackNetworkStateStore.current.connected || voteSession(repository, account) != requestSession) return@withLock
                 if (remoteSyncGate.withLock { pendingVotes()[id] } != vote) return@forEach
                 try {
                     val succeeded = repository.sendSongVote(id, vote, requestSession)
@@ -1160,19 +1217,40 @@ object SongLikeState {
 }
 
 internal suspend fun loadLikedSongPages(
-    pages: Flow<PlaylistPage>,
+    repository: YouTubeRepository,
     onProgress: (List<SongItem>) -> Unit,
 ): List<SongItem>? {
     val songs = linkedMapOf<String, SongItem>()
     var last: PlaylistPage? = null
     var hasSections = false
-    pages.collect { page ->
-        check(!page.isOffline) { "Liked songs are only available offline" }
-        hasSections = hasSections || page.sections.isNotEmpty()
-        page.songs.forEach { val _ = songs.getOrPut(it.id) { it } }
-        last = page
-        onProgress(songs.values.toList())
-    }
+    repository
+        .getPlaylistPages("VLLM", applyContentFilters = false)
+        .catch { error ->
+            val cursor = last
+            if (error is CancellationException || cursor == null || !cursor.hasMore) throw error
+            val transient =
+                when (error) {
+                    is MissingBrowseContinuationException, is IOException -> true
+                    is InnerTubeHttpException -> error.status.value in 500..599 || error.status.value == 408
+                    else -> false
+                }
+            if (!transient || !PlaybackNetworkStateStore.current.connected) throw error
+            YtLogger.w(
+                "SongLikeState",
+                "Retrying Liked songs after ${songs.size} songs type=${error::class.simpleName} " +
+                    "pagesRead=${cursor.seen.size + 1} pendingTracks=${cursor.pending.count { !it.fromSectionList }} " +
+                    "pendingSections=${cursor.pending.count { it.fromSectionList }}",
+            )
+            delay(1_000)
+            // playlistPages emits its starting page. Resume once without replaying those likes.
+            emitAll(repository.playlistPages(cursor, applyContentFilters = false).drop(1))
+        }.collect { page ->
+            check(!page.isOffline) { "Liked songs are only available offline" }
+            hasSections = hasSections || page.sections.isNotEmpty()
+            page.songs.forEach { val _ = songs.getOrPut(it.id) { it } }
+            last = page
+            onProgress(songs.values.toList())
+        }
     check(last?.hasMore != true) { "Liked songs are incomplete" }
     return songs.values.toList().takeIf { hasSections }
 }

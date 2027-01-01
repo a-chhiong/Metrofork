@@ -316,8 +316,8 @@ internal fun warmReplacementAction(
     if (shouldRetargetWarmedReplacement(targetPositionMs, replacementPositionMs, sourcePlaying) ||
         (preservePosition && replacementPositionMs < targetPositionMs)
     ) {
-        if (preservePosition && replacementPositionMs > targetPositionMs && !sourceSeekPending) {
-            return if (sourcePlaying) WarmReplacementAction.WAIT_FOR_SOURCE else WarmReplacementAction.FAILED
+        if (preservePosition && sourcePlaying && replacementPositionMs > targetPositionMs && !sourceSeekPending) {
+            return WarmReplacementAction.WAIT_FOR_SOURCE
         }
         if (!sourcePlaying || retargets == 0 || sourceSeekPending) {
             return if (retargets < MAX_SWITCH_RETARGETS) WarmReplacementAction.RETARGET else WarmReplacementAction.FAILED
@@ -459,7 +459,6 @@ class ExoPlaybackPlayer(
     private val playerInstanceIds = WeakHashMap<Player, Long>()
     private val pendingVolumeLogs = mutableMapOf<Player, Job>()
     private val systemAudioEffects = SystemAudioEffects(this.context)
-    private var sharedAudioSessionId = Util.generateAudioSessionId(this.context)
     private var exo = createPlayer()
     private val _playbackState = MutableStateFlow(exo.playbackState)
     private val tempoPitchLock = Any()
@@ -485,7 +484,7 @@ class ExoPlaybackPlayer(
         bufferForPlaybackMs: Int = 750,
         bufferForPlaybackAfterRebufferMs: Int = 2_000,
         role: AndroidPlaybackPlayerRole = AndroidPlaybackPlayerRole.PRIMARY,
-        audioSessionId: Int = sharedAudioSessionId,
+        sharedAudioSessionId: Int? = null,
     ): ExoPlayer {
         // In a Mix the sink can already be playing the next song while the main thread still owns the old one.
         lateinit var splice: AutomixSpliceAudioProcessor
@@ -536,7 +535,8 @@ class ExoPlaybackPlayer(
             .build()
             .apply {
                 createdPlayer = this
-                setAudioSessionId(audioSessionId)
+                // Media3 allocates new sessions on its playback thread.
+                if (sharedAudioSessionId != null && sharedAudioSessionId > 0) setAudioSessionId(sharedAudioSessionId)
                 setHandleAudioBecomingNoisy(true)
                 repeatMode =
                     if (role == AndroidPlaybackPlayerRole.PRIMARY && repeatOneEnabled) {
@@ -1118,6 +1118,11 @@ class ExoPlaybackPlayer(
 
             override fun onPlayerError(error: PlaybackException) {
                 if (source !== exo) return
+                // A queue request clears the old resource before Media3 can deliver its last error.
+                if (currentResource == null || speculativeQueueReplacementPreparation) {
+                    disableFailedOffload(error)
+                    return
+                }
                 Timber.tag(MUSIC_VIDEO_TAG).e(
                     "player error player=%s instance=%d videoId=%s code=%d type=%s positionMs=%d hasVideo=%s",
                     playerId(),
@@ -1128,8 +1133,6 @@ class ExoPlaybackPlayer(
                     exo.currentPosition.coerceAtLeast(0L),
                     currentResource?.hasVideo,
                 )
-                val isUncommittedQueueReplacement = speculativeQueueReplacementPreparation
-                if (!shouldReportActivePlaybackError(isUncommittedQueueReplacement)) return
                 if (shouldCompleteStuckPlayback(error, currentInstance, eofInstance)) {
                     completePlaybackAtEof()
                     return
@@ -1147,8 +1150,7 @@ class ExoPlaybackPlayer(
                 eventTime: AnalyticsListener.EventTime,
                 audioSinkError: Exception,
             ) {
-                if (source !== exo) return
-                if (!offloadRequested()) return
+                if (source !== exo || !offloadRequested()) return
                 val errorCode =
                     when (audioSinkError) {
                         is AudioSink.InitializationException -> PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED
@@ -1156,7 +1158,14 @@ class ExoPlaybackPlayer(
                         else -> return
                     }
                 // Media3 can retry recoverable sink errors forever without calling onPlayerError.
-                reportPlaybackFailure(PlaybackException("Audio offload output failed", audioSinkError, errorCode))
+                val error = PlaybackException("Audio offload output failed", audioSinkError, errorCode)
+                if (currentResource == null ||
+                    speculativeQueueReplacementPreparation
+                ) {
+                    disableFailedOffload(error)
+                } else {
+                    reportPlaybackFailure(error)
+                }
             }
 
             override fun onAudioUnderrun(
@@ -1948,6 +1957,13 @@ class ExoPlaybackPlayer(
 
     private fun expectsVideoSurface(): Boolean = activeVideoSurface != null || isVideoTransitionPending()
 
+    // Warming an offscreen decoder can block MediaCodec while Android reclaims background codecs.
+    private fun canWarmVideoTrack(): Boolean =
+        ProcessLifecycleOwner
+            .get()
+            .lifecycle.currentState
+            .isAtLeast(Lifecycle.State.STARTED)
+
     override fun setVideoSurface(surface: Any?) {
         Timber.tag(MUSIC_VIDEO_TAG).d(
             "surface attach player=%s instance=%d videoId=%s old=%s new=%s",
@@ -2231,12 +2247,7 @@ class ExoPlaybackPlayer(
                     bufferForPlaybackMs = SWITCH_READY_BUFFER_MS.toInt(),
                     role = AndroidPlaybackPlayerRole.SECONDARY,
                     // Xiaomi can stall a shared session after a muted preload idles in the background.
-                    audioSessionId =
-                        if (separateAudioSession) {
-                            Util.generateAudioSessionId(context)
-                        } else {
-                            sharedAudioSessionId
-                        },
+                    sharedAudioSessionId = if (separateAudioSession) null else exo.audioSessionId,
                 )
             normalizationProcessors[candidate]?.resource = resource
             if (startPaused && Settings.shared.crossfadeEnabled) {
@@ -2276,7 +2287,7 @@ class ExoPlaybackPlayer(
                     candidate,
                     shouldEnableVideoTrack(
                         hasVideo = resource.hasVideo,
-                        preserveWarmTrack = true,
+                        preserveWarmTrack = canWarmVideoTrack(),
                         hasSurface = activeVideoSurface != null,
                     ),
                 )
@@ -2940,7 +2951,6 @@ class ExoPlaybackPlayer(
             normalizationProcessors[candidate]?.refreshGain()
         }
         candidate.repeatMode = if (repeatOneEnabled) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
-        sharedAudioSessionId = candidate.audioSessionId
         if (!usesPlaylist) offloadSleepStallTracker.reset()
         val outgoingAudioSource = activeAudioSource
         // Snapshot the outgoing cache entry before the incoming track takes ownership; the tail keeps its source open.
@@ -3390,7 +3400,7 @@ class ExoPlaybackPlayer(
                         bufferForPlaybackMs = SWITCH_READY_BUFFER_MS.toInt(),
                         bufferForPlaybackAfterRebufferMs = SWITCH_READY_BUFFER_MS.toInt(),
                         role = AndroidPlaybackPlayerRole.SECONDARY,
-                        audioSessionId = if (freshAudioSession) Util.generateAudioSessionId(context) else sharedAudioSessionId,
+                        sharedAudioSessionId = if (freshAudioSession) null else previousPlayer.audioSessionId,
                     )
                 } else {
                     previousPlayer
@@ -3401,7 +3411,7 @@ class ExoPlaybackPlayer(
                 candidate,
                 shouldEnableVideoTrack(
                     hasVideo = preparedResource.hasVideo,
-                    preserveWarmTrack = prepareInBackground || isVideoTransitionPending(),
+                    preserveWarmTrack = (prepareInBackground && canWarmVideoTrack()) || isVideoTransitionPending(),
                     hasSurface = activeVideoSurface != null,
                 ),
             )
@@ -3514,6 +3524,8 @@ class ExoPlaybackPlayer(
                                                 WarmReplacementAction.RETARGET -> {
                                                     candidate.playWhenReady = warmingPlayback()
                                                     setPlaybackParameters(candidate, currentTempoPitch())
+                                                    // Seeking flushes the sped-up audio. Draining it would restart a paused replacement.
+                                                    catchUpUsed = false
                                                     retargets++
                                                     sourceSeekPending = false
                                                     Timber.tag(MUSIC_VIDEO_TAG).d(
@@ -3688,7 +3700,6 @@ class ExoPlaybackPlayer(
                             offloadSleepStallTracker.reset()
                             exo = candidate
                             candidate.repeatMode = if (repeatOneEnabled) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
-                            if (freshAudioSession) sharedAudioSessionId = candidate.audioSessionId
                             currentResource = preparedResource
                             activeAudioSource = nextAudioSource
                             activeVideoSource = nextVideoSource
@@ -4183,16 +4194,22 @@ class ExoPlaybackPlayer(
         return TimeoutException("Stream stalled before the output could play").apply { addSuppressed(error) }
     }
 
+    private fun disableFailedOffload(
+        error: Throwable,
+        activeOutputFailure: Boolean = true,
+    ) {
+        if (!offloadRequested() || !isOffloadOutputFailure(error, silenceSupport[exo]?.lastOutputOffloaded == true)) return
+        markOffloadFailed(activeOutputFailure)
+        updateOffloadPreferences(exo)
+        nextPlayer?.let { updateOffloadPreferences(it) }
+    }
+
     private fun reportPlaybackFailure(
         playerError: Throwable,
         activeOutputFailure: Boolean = true,
     ) {
         val error = stallCause(playerError)
-        if (offloadRequested() && isOffloadOutputFailure(error, silenceSupport[exo]?.lastOutputOffloaded == true)) {
-            markOffloadFailed(activeOutputFailure)
-            updateOffloadPreferences(exo)
-            nextPlayer?.let { updateOffloadPreferences(it) }
-        }
+        disableFailedOffload(error, activeOutputFailure)
         val failure =
             createPlaybackFailure(
                 stage = "audio_stream",
@@ -4628,8 +4645,6 @@ internal fun playbackIntentForPreparation(
     if (!preserveCurrentIntent) player.playWhenReady = playWhenReadyProvider?.invoke() ?: resumePlayback
     return playWhenReadyProvider ?: { player.playWhenReady }
 }
-
-internal fun shouldReportActivePlaybackError(isSpeculativeQueueReplacement: Boolean): Boolean = !isSpeculativeQueueReplacement
 
 internal suspend fun prepareStreamReplacement(
     player: Player,
@@ -5271,5 +5286,5 @@ internal fun Throwable.media3PlaybackFailureCategory(): PlaybackFailureCategory 
             PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED,
             -> PlaybackFailureCategory.RENDERER
 
-            else -> PlaybackFailureClassifier.fromThrowable(this)
+            else -> if (isUnexpectedVideoCodecFailure()) PlaybackFailureCategory.RENDERER else PlaybackFailureClassifier.fromThrowable(this)
         }
