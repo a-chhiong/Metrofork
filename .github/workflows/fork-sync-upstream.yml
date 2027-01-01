@@ -50,8 +50,7 @@ jobs:
             git submodule update --init --recursive
             echo "updated=true" >> "$GITHUB_OUTPUT"
           }
-          # Keep fork changes on conflicting lines while taking other upstream updates.
-          if git merge --no-edit -X ours upstream/main; then
+          if git merge --no-edit upstream/main; then
             if [ "$(git rev-parse HEAD)" = "$before" ]; then
               echo "updated=false" >> "$GITHUB_OUTPUT"
               exit 0
@@ -59,16 +58,12 @@ jobs:
             finalize_merge
             exit 0
           fi
-          mapfile -t conflicts < <(git diff --name-only --diff-filter=U)
-          for path in "${conflicts[@]}"; do
-            if ! git cat-file -e "HEAD:$path" 2>/dev/null; then
-              # Files removed on the fork stay removed even when upstream edits them.
-              git rm -q -- "$path"
-            else
-              git checkout --ours -- "$path"
-              git add -- "$path"
-            fi
-          done
+          if ! python3 scripts/resolve_fork_sync_conflicts.py; then
+            echo "Unresolved merge conflicts:" >&2
+            git diff --name-only --diff-filter=U >&2
+            git merge --abort
+            exit 1
+          fi
           if [ -n "$(git diff --name-only --diff-filter=U)" ]; then
             echo "Unresolved merge conflicts:" >&2
             git diff --name-only --diff-filter=U >&2
