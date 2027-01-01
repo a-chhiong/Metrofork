@@ -143,6 +143,7 @@ import com.metrolist.shared.ui.components.lyrics.rememberLyricsLineSyncState
 import com.metrolist.shared.ui.components.playbackMarquee
 import com.metrolist.shared.ui.components.sliders.MetroProgressTransitionState
 import com.metrolist.shared.ui.icons.MetrolistIcons
+import com.metrolist.shared.ui.theme.spatialMotion
 import com.metrolist.shared.ui.utils.ArtworkBlurStyle
 import com.metrolist.shared.ui.utils.DragScrollableColumn
 import com.metrolist.shared.utils.OsUtil
@@ -158,6 +159,9 @@ import kotlin.time.Duration.Companion.milliseconds
 
 private val miniplayerDefaultSize = DpSize(420.dp, 160.dp)
 private val miniplayerLyricsHeight = 240.dp
+
+// The miniplayer draws its own resize grip. Windows keeps a fixed size in its native frame.
+private val miniplayerResizable = OsUtil.isLinux || OsUtil.isMac
 
 @Composable
 fun MiniplayerWindow() {
@@ -181,11 +185,12 @@ fun MiniplayerWindow() {
             else -> miniplayerDefaultSize
         }
     // Keep the native window fixed so tiling window managers still open it as a floating window.
-    val canResize = OsUtil.isLinux && !isFocusMode
+    val canResize = miniplayerResizable && !isFocusMode
     var preferredSize by remember { mutableStateOf<DpSize?>(null) }
     var manuallyResizedWithLyrics by remember(showLyricsOnPlayer) { mutableStateOf(false) }
     var lyricBounds by remember { mutableStateOf<Rect?>(null) }
-    if (canResize && showLyricsOnPlayer) {
+    // Other platforms show ActiveLyricsLine, which fetches lyrics itself.
+    if (OsUtil.isLinux && canResize && showLyricsOnPlayer) {
         val track = PlayerState.currentTrack
         val network by PlaybackNetworkStateStore.state.collectAsState()
         LaunchedEffect(
@@ -375,10 +380,12 @@ private fun StandardMiniplayer(
             val showArtwork = !adaptive || (maxWidth >= 350.dp && maxHeight >= 90.dp)
             val showProgress = !adaptive || maxHeight >= 138.dp
             val showMetadata = !adaptive || (maxWidth >= 350.dp && maxHeight >= 148.dp)
-            val showLyrics = Settings.shared.showLyricsOnPlayer && (!OsUtil.isLinux || maxHeight >= 210.dp)
+            // ActiveLyricsLine reserves two lines on macOS. The Linux list falls back to one.
+            val minLyricsHeight = if (OsUtil.isLinux) 210.dp else 220.dp
+            val showLyrics = Settings.shared.showLyricsOnPlayer && (!miniplayerResizable || maxHeight >= minLyricsHeight)
 
             if (!OsUtil.isLinux) {
-                if (Settings.shared.playerBackgroundStyle == PlayerBackgroundStyle.BLURRED_ARTWORK) {
+                if (Settings.shared.displayedPlayerBackgroundStyle == PlayerBackgroundStyle.BLURRED_ARTWORK) {
                     AsyncImage(
                         url = PlayerState.currentArtworkUrl ?: "",
                         artworkPreview = PlayerState.artworkPreview,
@@ -701,7 +708,7 @@ private fun FocusModeMiniplayer(
                 shape = RoundedCornerShape(0.dp),
                 contentScale = ContentScale.Crop,
                 blur =
-                    if (!OsUtil.isLinux && showControls) {
+                    if (!OsUtil.isLinux && showControls && !Settings.shared.removesBlur) {
                         ArtworkBlurStyle(radius = 16.dp, backgroundColor = Color.Black)
                     } else {
                         null
@@ -930,7 +937,7 @@ private fun PlaybackControls(colorScheme: ColorScheme) {
             } else {
                 1.3f
             },
-        animationSpec = spring(dampingRatio = 0.6f, stiffness = 500f),
+        animationSpec = spatialMotion(spring(dampingRatio = 0.6f, stiffness = 500f)),
     )
     val backButtonWeight by animateFloatAsState(
         targetValue =
@@ -941,7 +948,7 @@ private fun PlaybackControls(colorScheme: ColorScheme) {
             } else {
                 0.45f
             },
-        animationSpec = spring(dampingRatio = 0.6f, stiffness = 500f),
+        animationSpec = spatialMotion(spring(dampingRatio = 0.6f, stiffness = 500f)),
     )
     val nextButtonWeight by animateFloatAsState(
         targetValue =
@@ -952,7 +959,7 @@ private fun PlaybackControls(colorScheme: ColorScheme) {
             } else {
                 0.45f
             },
-        animationSpec = spring(dampingRatio = 0.6f, stiffness = 500f),
+        animationSpec = spatialMotion(spring(dampingRatio = 0.6f, stiffness = 500f)),
     )
 
     Row(
@@ -1046,7 +1053,7 @@ private fun MiniplayerVolume(
             event.changes.forEach { it.consume() }
         },
     ) {
-        // Narrow Linux windows can leave no room beside the playback controls.
+        // Narrow windows can leave no room beside the playback controls.
         if (maxWidth < 32.dp) return@BoxWithConstraints
         val showSlider = maxWidth >= 80.dp
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
