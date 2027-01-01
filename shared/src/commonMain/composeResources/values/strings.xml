@@ -1478,16 +1478,6 @@
     <string name="voice_search_unavailable">Voice search is not available on this device.</string>
     <!-- Translators: Supporting text beneath the voice search setting option in the settings. -->
     <string name="voice_search_setting_desc">Use the microphone button to search by voice. Hold the Search navigation item to recognize music playing nearby.</string>
-    <!-- Translators: Title of the language setting in the voice search group. -->
-    <string name="voice_search_language">Language</string>
-    <!-- Translators: Supporting text beneath the voice search language setting. -->
-    <string name="voice_search_language_desc">Language for voice search. System default follows the phone.</string>
-    <!-- Translators: Title of the optional second voice search language setting. -->
-    <string name="voice_search_secondary_language">Second language</string>
-    <!-- Translators: Supporting text beneath the second voice search language setting. -->
-    <string name="voice_search_secondary_language_desc">Optional extra language for quick switching in Search and automatic detection on Android 14+.</string>
-    <!-- Translators: Content description for the voice search language switcher button in Search. -->
-    <string name="voice_search_switch_language">Switch voice search language</string>
 
     <!-- Settings: Backup & Restore -->
     <!-- Translators: Heading for restore in the Backup & Restore. -->

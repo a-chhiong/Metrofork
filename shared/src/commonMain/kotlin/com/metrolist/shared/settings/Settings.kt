@@ -284,8 +284,6 @@ import com.metrolist.shared.constants.VarispeedKey
 import com.metrolist.shared.constants.VideoViewerVisibleKey
 import com.metrolist.shared.constants.VintageMiniPlayerButtonsKey
 import com.metrolist.shared.constants.VoiceSearchEnabledKey
-import com.metrolist.shared.constants.VoiceSearchLanguageKey
-import com.metrolist.shared.constants.VoiceSearchSecondaryLanguageKey
 import com.metrolist.shared.constants.WideMiniPlayerButtonsKey
 import com.metrolist.shared.constants.WidgetLayoutsJsonKey
 import com.metrolist.shared.constants.WrappedCardDismissedYearKey
@@ -630,19 +628,6 @@ class Settings(
     var floatingTopBar by preference(FloatingTopBarKey, false)
     var floatingSearch by preference(false)
     var voiceSearchEnabled by preference(VoiceSearchEnabledKey, true)
-    var voiceSearchLanguage by preference(VoiceSearchLanguageKey, "SYSTEM")
-    val voiceSearchLanguageTag: String?
-        get() = voiceSearchLanguage.takeIf { it.isNotBlank() && !it.equals("SYSTEM", ignoreCase = true) }
-    var voiceSearchSecondaryLanguage by preference(VoiceSearchSecondaryLanguageKey, "")
-    val voiceSearchAdditionalLanguageTags: List<String>
-        get() =
-            listOf(voiceSearchSecondaryLanguage)
-                .map(String::trim)
-                .filter {
-                    it.isNotEmpty() &&
-                        !it.equals("SYSTEM", ignoreCase = true) &&
-                        !it.equals(voiceSearchLanguage, ignoreCase = true)
-                }
 
     var playerCanvasEnabled by preference(false)
 

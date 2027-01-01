@@ -7,11 +7,9 @@
 
 package com.metrolist.shared.ui.screens
 
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -56,7 +54,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -72,7 +69,6 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
@@ -164,10 +160,6 @@ fun SearchScreen(
     onMixClick: (YTItem) -> Unit = {},
     itemContainer: @Composable (YTItem, @Composable () -> Unit) -> Unit = { _, content -> content() },
     onMicrophoneClick: (() -> Unit)? = null,
-    microphoneLanguageLabel: String? = null,
-    microphoneLanguageContentDescription: String? = null,
-    onMicrophoneLanguageClick: (() -> Unit)? = null,
-    onMicrophoneLanguageLongClick: (() -> Unit)? = null,
     focusRequester: FocusRequester = remember { FocusRequester() },
     showSearchBar: Boolean = true,
     searchBarEndPadding: Dp = 0.dp,
@@ -209,10 +201,6 @@ fun SearchScreen(
                                 onBack = onBack,
                                 onMicrophoneClick = onMicrophoneClick,
                                 microphoneContentDescription = text.microphoneContentDescription,
-                                microphoneLanguageLabel = microphoneLanguageLabel,
-                                microphoneLanguageContentDescription = microphoneLanguageContentDescription,
-                                onMicrophoneLanguageClick = onMicrophoneLanguageClick,
-                                onMicrophoneLanguageLongClick = onMicrophoneLanguageLongClick,
                                 isQuerySubmitted = isQuerySubmitted,
                                 focusRequester = focusRequester,
                                 placeholder = text.searchPlaceholder,
@@ -283,10 +271,6 @@ fun SearchBar(
     history: List<String> = emptyList(),
     onHistoryItemClick: (String) -> Unit = {},
     onRemoveHistoryItem: (String) -> Unit = {},
-    microphoneLanguageLabel: String? = null,
-    microphoneLanguageContentDescription: String? = null,
-    onMicrophoneLanguageClick: (() -> Unit)? = null,
-    onMicrophoneLanguageLongClick: (() -> Unit)? = null,
 ) {
     val isTv = LocalIsTv.current
     val textFieldState = rememberTextFieldState(initialText = query)
@@ -362,26 +346,16 @@ fun SearchBar(
                                     Icon(imageVector = MetrolistIcons.Default.Clear, contentDescription = clearLabel)
                                 }
                             } else if (onMicrophoneClick != null) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    if (!microphoneLanguageLabel.isNullOrBlank() && onMicrophoneLanguageClick != null) {
-                                        VoiceSearchLanguageChip(
-                                            label = microphoneLanguageLabel,
-                                            contentDescription = microphoneLanguageContentDescription,
-                                            onClick = onMicrophoneLanguageClick,
-                                            onLongClick = onMicrophoneLanguageLongClick,
-                                        )
-                                    }
-                                    IconButton(
-                                        onClick = onMicrophoneClick,
-                                        modifier = Modifier.size(48.dp),
-                                        shapes = IconButtonDefaults.shapes(),
-                                    ) {
-                                        Icon(
-                                            imageVector = MetrolistIcons.Rounded.Mic,
-                                            contentDescription = microphoneContentDescription,
-                                            modifier = Modifier.size(24.dp),
-                                        )
-                                    }
+                                IconButton(
+                                    onClick = onMicrophoneClick,
+                                    modifier = Modifier.size(48.dp),
+                                    shapes = IconButtonDefaults.shapes(),
+                                ) {
+                                    Icon(
+                                        imageVector = MetrolistIcons.Rounded.Mic,
+                                        contentDescription = microphoneContentDescription,
+                                        modifier = Modifier.size(24.dp),
+                                    )
                                 }
                             }
                         },
@@ -520,27 +494,17 @@ fun SearchBar(
                             )
                         }
                     } else if (onMicrophoneClick != null) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (!microphoneLanguageLabel.isNullOrBlank() && onMicrophoneLanguageClick != null) {
-                                VoiceSearchLanguageChip(
-                                    label = microphoneLanguageLabel,
-                                    contentDescription = microphoneLanguageContentDescription,
-                                    onClick = onMicrophoneLanguageClick,
-                                    onLongClick = onMicrophoneLanguageLongClick,
-                                )
-                            }
-                            IconButton(
-                                onClick = onMicrophoneClick,
-                                modifier = Modifier.size(barHeight).tvFocusHighlight(CircleShape, scale = 1f),
-                                shapes = IconButtonDefaults.shapes(),
-                            ) {
-                                Icon(
-                                    imageVector = MetrolistIcons.Rounded.Mic,
-                                    contentDescription = microphoneContentDescription,
-                                    modifier = Modifier.size(iconSize),
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
+                        IconButton(
+                            onClick = onMicrophoneClick,
+                            modifier = Modifier.size(barHeight).tvFocusHighlight(CircleShape, scale = 1f),
+                            shapes = IconButtonDefaults.shapes(),
+                        ) {
+                            Icon(
+                                imageVector = MetrolistIcons.Rounded.Mic,
+                                contentDescription = microphoneContentDescription,
+                                modifier = Modifier.size(iconSize),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
                     }
                 }
@@ -600,38 +564,5 @@ fun SearchBar(
                 }
             }
         }
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun VoiceSearchLanguageChip(
-    label: String,
-    contentDescription: String?,
-    onClick: () -> Unit,
-    onLongClick: (() -> Unit)?,
-) {
-    Surface(
-        shape = CircleShape,
-        color = MaterialTheme.colorScheme.secondaryContainer,
-        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-        modifier =
-            Modifier
-                .clip(CircleShape)
-                .combinedClickable(
-                    onClick = onClick,
-                    onLongClick = onLongClick,
-                ).semantics {
-                    if (contentDescription != null) {
-                        this.contentDescription = contentDescription
-                    }
-                },
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            maxLines = 1,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-        )
     }
 }
