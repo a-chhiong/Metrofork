@@ -114,6 +114,36 @@ internal fun SettingsUiRegistryBuilder.registerContentSettings(host: SharedSetti
                 }
             }
         }
+        val voiceSearchLanguageChoices = host.hostChoices[SettingsHostChoice.APP_LANGUAGE].orEmpty()
+        if (host.platform == SettingsPlatform.ANDROID && voiceSearchLanguageChoices.isNotEmpty()) {
+            val selectedVoiceSearchLanguage = settings.voiceSearchLanguage
+            val secondaryVoiceSearchChoices =
+                listOf(SettingsChoice("", stringResource(Res.string.none))) +
+                    voiceSearchLanguageChoices.filterNot { it.id.equals("SYSTEM", ignoreCase = true) }
+            val selectedSecondaryVoiceSearchLanguage = settings.voiceSearchSecondaryLanguage
+            group("voiceSearch", stringResource(Res.string.voice_search)) {
+                choice(
+                    id = "voiceSearchLanguage",
+                    title = stringResource(Res.string.voice_search_language),
+                    valueLabel =
+                        voiceSearchLanguageChoices.firstOrNull { it.id == selectedVoiceSearchLanguage }?.label
+                            ?: selectedVoiceSearchLanguage,
+                    choices = voiceSearchLanguageChoices,
+                    selectedChoiceId = selectedVoiceSearchLanguage,
+                    description = stringResource(Res.string.voice_search_language_desc),
+                ) { settings.voiceSearchLanguage = it }
+                choice(
+                    id = "voiceSearchSecondaryLanguage",
+                    title = stringResource(Res.string.voice_search_secondary_language),
+                    valueLabel =
+                        secondaryVoiceSearchChoices.firstOrNull { it.id == selectedSecondaryVoiceSearchLanguage }?.label
+                            ?: selectedSecondaryVoiceSearchLanguage,
+                    choices = secondaryVoiceSearchChoices,
+                    selectedChoiceId = selectedSecondaryVoiceSearchLanguage,
+                    description = stringResource(Res.string.voice_search_secondary_language_desc),
+                ) { settings.voiceSearchSecondaryLanguage = it }
+            }
+        }
         group("network", stringResource(Res.string.settings_network)) {
             // Desktop networks are never reported as mobile data, so only blocking everything applies there.
             if (host.platform == SettingsPlatform.DESKTOP) {
