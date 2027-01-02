@@ -2,8 +2,6 @@ package com.metrolist.shared.playback.automix
 
 import org.metrolist.beatweave.learned.BeatThisBackend
 import org.metrolist.beatweave.learned.BeatThisLogits
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import kotlin.math.cos
 import kotlin.math.pow
 import kotlin.math.sin
@@ -25,7 +23,7 @@ private const val TILE_ROWS = 48
 /** How many tokens one round of attention handles. */
 private const val ROUND = 25
 
-private typealias Rows = Array<FloatArray>
+internal typealias Rows = Array<FloatArray>
 
 /** Reuses arrays between layers. New ones for every layer kept the garbage collector busy for a fifth of the analysis. */
 private class Arena(
@@ -59,7 +57,7 @@ internal class MixBeatModel(
     file: ByteArray,
     override val modelId: String,
 ) : BeatThisBackend {
-    private val data = ByteBuffer.wrap(file).order(ByteOrder.LITTLE_ENDIAN).also { require(it.getInt() == MAGIC) { "Unknown model" } }
+    private val data = ModelReader(file).also { require(it.getInt() == MAGIC) { "Unknown model" } }
     private val channels = IntArray(3) { data.getInt() }
     private val features = data.getInt()
     private val width = data.getInt()
@@ -366,7 +364,7 @@ private fun Rows.channel(
     bands: Int,
 ) = copyOfRange(index * bands, (index + 1) * bands)
 
-private fun FloatArray.shift(
+internal fun FloatArray.shift(
     by: Int,
     output: FloatArray,
 ) {
@@ -379,7 +377,7 @@ private fun FloatArray.addAll(value: Float) {
 }
 
 /** Adds every row of [input], scaled by [weights], to each row. */
-private fun Rows.addProduct(
+internal fun Rows.addProduct(
     weights: Rows,
     input: Rows,
 ) {
@@ -423,7 +421,7 @@ private fun FloatArray.addScaled(
     }
 }
 
-private fun Rows.rectify() {
+internal fun Rows.rectify() {
     for (row in this) {
         for (i in row.indices) row[i] = maxOf(row[i], 0f)
     }
@@ -468,4 +466,20 @@ private fun expNegative(x: Float): Float {
     val whole = power.toInt() - 1
     val rest = power - whole
     return Float.fromBits((whole + 127) shl 23) * (0.99992508f + rest * (0.69583354f + rest * (0.22606716f + rest * 0.078024523f)))
+}
+
+internal class ModelReader(
+    private val bytes: ByteArray,
+) {
+    private var offset = 0
+
+    fun get() = bytes[offset++]
+
+    fun getInt(): Int =
+        (get().toInt() and 255) or ((get().toInt() and 255) shl 8) or
+            ((get().toInt() and 255) shl 16) or (get().toInt() shl 24)
+
+    fun getFloat() = Float.fromBits(getInt())
+
+    fun hasRemaining() = offset != bytes.size
 }

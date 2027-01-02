@@ -15,10 +15,11 @@ import com.metrolist.shared.model.BuiltinPlaylist
 import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.playback.IosPlaybackController
 import com.metrolist.shared.playback.PlaybackSnackbarEvents
-import com.metrolist.shared.playback.fromPlaylist
+import com.metrolist.shared.playback.playlistMixId
 import com.metrolist.shared.settings.BlockedContent
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.state.GlobalYouTubeRepository
+import com.metrolist.shared.ui.mobile.fromOrderedPlaylist
 import com.metrolist.shared.ui.settings.iosAppResourceEnvironment
 import com.metrolist.shared.utils.Logger
 import kotlinx.coroutines.CancellationException
@@ -90,7 +91,6 @@ object IosPlaylistWidget {
                                 GlobalYouTubeRepository.instance.run {
                                     completePlaylistPage(getPlaylistPlaybackPage(id), applyContentFilters = false)
                                         .songs
-                                        .fromPlaylist(id, title)
                                 }
                             } else {
                                 database.widgetTargetSongs(type, id, title) { database.cachedSongs() }
@@ -107,7 +107,10 @@ object IosPlaylistWidget {
                 if (playable.isEmpty()) {
                     PlaybackSnackbarEvents.emit(Res.string.playlist_unavailable)
                 } else {
-                    controller.playQueueAtGeneration(generation, playable, startIndex = 0, queueTitle = title)
+                    val builtin = widgetBuiltinPlaylist(type, id)
+                    val origin = playlistMixId(builtin?.id ?: id)
+                    val ordered = playable.fromOrderedPlaylist(id.takeIf { builtin == null }, title, origin)
+                    controller.playQueueAtGeneration(generation, ordered, startIndex = 0, queueTitle = title)
                 }
             }
     }

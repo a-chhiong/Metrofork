@@ -125,7 +125,7 @@ internal fun MobileItemMenu(
     onShareText: ((String) -> Unit)? = null,
 ) {
     if (item is PlaylistItem && item.id.startsWith("auto:") && item.id != "auto:liked") {
-        BuiltinPlaylistMenu(item, database, onDismiss)
+        BuiltinPlaylistMenu(item, database, onDismiss = onDismiss)
         return
     }
     val inRoom by listenTogetherManager.isInRoom.collectAsState()

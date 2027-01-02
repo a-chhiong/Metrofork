@@ -41,11 +41,13 @@ import com.metrolist.shared.playback.QUEUE_SOURCE_ADDED_MANUALLY
 import com.metrolist.shared.playback.QueueRemoval
 import com.metrolist.shared.playback.QueueUndo
 import com.metrolist.shared.playback.SleepTimerState
+import com.metrolist.shared.playback.albumMixId
 import com.metrolist.shared.playback.automix.MixPreviewSource
 import com.metrolist.shared.playback.ffmpeg.DirectPlaybackCache
 import com.metrolist.shared.playback.fromPlaylist
 import com.metrolist.shared.playback.isRecommendationGeneratedQueueSource
 import com.metrolist.shared.playback.isRecommendedQueueSource
+import com.metrolist.shared.playback.playlistMixId
 import com.metrolist.shared.playback.queuePlaylist
 import com.metrolist.shared.playback.randomShuffleStartIndex
 import com.metrolist.shared.playback.shouldPlayAfterSongChange
@@ -79,6 +81,7 @@ import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -89,6 +92,8 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import org.jetbrains.compose.resources.getString
 import timber.log.Timber
+import java.io.IOException
+import java.util.concurrent.ExecutionException
 
 val LocalPlayerConnection = staticCompositionLocalOf<PlayerConnection?> { null }
 
@@ -623,11 +628,20 @@ class PlayerConnection(
     ) {
         scope.launch(Dispatchers.IO) {
             val consumed =
-                MusicService.consumePersistedPlayWhenReady(
-                    expectedWriterRevision = expectedWriterRevision,
-                    expectedStateRevision = expectedStateRevision,
-                    shouldCommit = { musicService == null && !bindingRequested },
-                )
+                try {
+                    MusicService.consumePersistedPlayWhenReady(
+                        expectedWriterRevision = expectedWriterRevision,
+                        expectedStateRevision = expectedStateRevision,
+                        shouldCommit = { musicService == null && !bindingRequested },
+                    )
+                } catch (error: ExecutionException) {
+                    val cause = error.cause
+                    if (cause is CancellationException) throw cause
+                    if (cause !is IOException) throw error
+                    // Leave the dismissal pending so the service can save it after restore.
+                    Timber.w(cause, "Could not clear the saved playback resume flag")
+                    return@launch
+                }
             if (consumed) {
                 withContext(Dispatchers.Main) {
                     if (musicService == null && !bindingRequested && !MusicService.running.value) {
@@ -782,7 +796,8 @@ class PlayerConnection(
                                 ?: flowOf(0f)
                         }
                     }.map { fraction -> resource?.let { it to fraction } }
-                }.distinctUntilChanged()
+                }.flowOn(Dispatchers.IO)
+                .distinctUntilChanged()
                 .collect {
                     storedSong = it
                     updateProgress()
@@ -956,7 +971,9 @@ class PlayerConnection(
         albumId: String,
         title: String,
         shuffle: Boolean = false,
-    ) = playPagedCollection(title, shuffle) { GlobalYouTubeRepository.instance.getAlbumPlaybackPage(albumId) }
+    ) = playPagedCollection(title, shuffle, mixingOrigin = albumMixId(albumId)) {
+        GlobalYouTubeRepository.instance.getAlbumPlaybackPage(albumId)
+    }
 
     fun queuePlaylist(
         playlistId: String,
@@ -1002,6 +1019,7 @@ class PlayerConnection(
         title: String,
         shuffle: Boolean,
         playlistId: String? = null,
+        mixingOrigin: String? = playlistId?.let(::playlistMixId),
         load: suspend () -> PlaylistPage?,
     ) {
         val generation = reserveExplicitPlaybackGeneration()
@@ -1035,7 +1053,7 @@ class PlayerConnection(
                             finite = true,
                             playlistPage = page,
                             startVideo = false,
-                            mixingOrigin = playlistId,
+                            mixingOrigin = mixingOrigin,
                         )
                     }
                 } catch (e: CancellationException) {
