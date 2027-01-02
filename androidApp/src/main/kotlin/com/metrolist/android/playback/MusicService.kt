@@ -2149,19 +2149,22 @@ class MusicService :
             category
         }
 
-    /** Drops saved audio the player could not parse, and returns whether [resource] was such a file. */
+    /** Returns whether the failed resource was saved audio, even when the file must be kept. */
     private suspend fun dropCorruptAudio(
         videoId: String,
         resource: PlaybackResource?,
         error: Throwable?,
     ): Boolean {
-        if (!isMalformedAudioFailure(error)) return false
-        DirectPlaybackCache.discard(resource?.videoId ?: videoId)
-        if (!isCorruptCachedAudioFailure(resource, error)) return false
-        val removed = audioCacheManager.removeCorruptCache(videoId)
+        if (error == null || !isMalformedAudioFailure(error)) return false
+        if (resource?.profileId != CACHED_AUDIO_PROFILE_ID) {
+            DirectPlaybackCache.discard(resource?.videoId ?: videoId)
+            return false
+        }
+        if (resource.videoId != videoId) return false
+        val removed = audioCacheManager.removeCorruptCache(resource, error)
         PlaybackEventLog.warn(
             PlaybackEventKind.RECOVERY,
-            "Android cached audio was corrupt or incomplete.",
+            "Android could not read saved audio.",
             videoId = videoId,
             details = mapOf("cacheRemoved" to removed.toString()),
             error = error,
@@ -2233,8 +2236,9 @@ class MusicService :
             )
             return
         }
-        val connected = PlaybackNetworkStateStore.current.connected
         val corruptSavedAudio = dropCorruptAudio(videoId, player.currentPlaybackResource.value, failure.cause)
+        if (!isCurrentRecovery()) return
+        val connected = PlaybackNetworkStateStore.current.connected
         // Without a connection nothing can replace a corrupt file, so the queue moves on instead of waiting.
         val canRecover = PlaybackRecoveryPolicy.canRecover(failure) && (connected || !corruptSavedAudio)
         transitions.cancelAndroidCrossfade()
@@ -2693,6 +2697,7 @@ class MusicService :
                 )
         var errorReason: String? = null
         var playbackFailure: Throwable? = null
+        var savedAudioFailedOffline = false
         var urlRecoveryBudget: PlaybackRecoveryBudget? = null
 
         suspend fun startOnce(): Boolean {
@@ -2746,13 +2751,22 @@ class MusicService :
             var resolveBudget = PlaybackRecoveryBudget.starting(SystemClock.elapsedRealtime())
             val resolveTimeoutMessage = getString(Res.string.playback_unable_to_play_queued_track)
 
-            suspend fun resolveWithinBudget(video: Boolean = wantVideo): PlaybackFetchResult =
-                withQueuePlaybackResolveDeadline(resolveBudget.deadlineAtMs, SystemClock::elapsedRealtime) {
-                    fetchPlaybackResource(playbackSong, wantVideo = video)
+            suspend fun resolveWithinBudget(
+                video: Boolean = wantVideo,
+                previousFailure: Throwable? = null,
+            ): PlaybackFetchResult {
+                var lastFailure = previousFailure
+                return withQueuePlaybackResolveDeadline(resolveBudget.deadlineAtMs, SystemClock::elapsedRealtime) {
+                    fetchPlaybackResource(playbackSong, wantVideo = video, onVideoFailure = { lastFailure = it })
                 } ?: PlaybackFetchResult(
                     errorReason = resolveTimeoutMessage,
-                    failure = TimeoutException("Queue stream resolution exceeded its deadline"),
+                    failure =
+                        TimeoutException("Queue stream resolution exceeded its deadline").apply {
+                            // A previous HTTP or decoder error must not change how the player handles this timeout.
+                            lastFailure?.let { addSuppressed(it) }
+                        },
                 )
+            }
             var result =
                 selection.cachedAudio?.let { PlaybackFetchResult(resource = it) }
                     ?: resolveWithinBudget()
@@ -2770,7 +2784,7 @@ class MusicService :
                 result.resource == null &&
                 result.failure != null &&
                 PlaybackNetworkStateStore.current.connected &&
-                resolveBudget.canStart(SystemClock.elapsedRealtime())
+                resolveBudget.canRetryQueueResolution(SystemClock.elapsedRealtime(), QUEUE_RESOLVE_RETRY_DELAY_MS)
             ) {
                 if (!canCommitSelection()) return false
                 val category = PlaybackFailureClassifier.fromThrowable(result.failure)
@@ -2780,16 +2794,21 @@ class MusicService :
                         budget = resolveBudget,
                         nowMs = SystemClock.elapsedRealtime(),
                     )
-                resolveBudget = decision.budget
                 if (decision.action == PlaybackRecoveryAction.NONE) break
 
                 delay(QUEUE_RESOLVE_RETRY_DELAY_MS.milliseconds)
                 if (!canCommitSelection()) return false
+                if (!PlaybackNetworkStateStore.current.connected ||
+                    !resolveBudget.canRetryQueueResolution(SystemClock.elapsedRealtime())
+                ) {
+                    break
+                }
+                resolveBudget = decision.budget
                 result =
                     if (decision.action == PlaybackRecoveryAction.RETRY_SAME_URL ||
                         decision.action == PlaybackRecoveryAction.REBUILD_RENDERER
                     ) {
-                        resolveWithinBudget()
+                        resolveWithinBudget(previousFailure = result.failure)
                     } else {
                         val recovery =
                             withQueuePlaybackResolveDeadline(resolveBudget.deadlineAtMs, SystemClock::elapsedRealtime) {
@@ -2832,7 +2851,9 @@ class MusicService :
                     playbackSong = fallback.song
                     playbackPosition = fallback.positionMs
                     hints = playbackSong.toAndroidContentHints(wantVideo = false)
-                    result = fallback.cachedAudio?.let { PlaybackFetchResult(resource = it) } ?: resolveWithinBudget(video = false)
+                    result =
+                        fallback.cachedAudio?.let { PlaybackFetchResult(resource = it) }
+                            ?: resolveWithinBudget(video = false, previousFailure = result.failure)
                 }
             }
             errorReason = result.errorReason
@@ -2890,14 +2911,20 @@ class MusicService :
                 if (!canCommitSelection()) return false
 
                 val currentFailure = prepareFailure ?: IllegalStateException("Prepared stream could not start")
-                dropCorruptAudio(playbackSong.id, resource, currentFailure)
+                if (dropCorruptAudio(playbackSong.id, resource, currentFailure) && !PlaybackNetworkStateStore.current.connected) {
+                    savedAudioFailedOffline = true
+                    playbackFailure = currentFailure
+                    return false
+                }
+                if (!canCommitSelection()) return false
                 val fallback = fallbackToOriginalAudioSelection(sourceSong, playbackSong, targetPosition, cachedAudio)
                 if (fallback != null) {
                     playbackSong = fallback.song
                     playbackPosition = fallback.positionMs
                     hints = playbackSong.toAndroidContentHints(wantVideo = false)
                     val originalAudio =
-                        fallback.cachedAudio?.let { PlaybackFetchResult(resource = it) } ?: resolveWithinBudget(video = false)
+                        fallback.cachedAudio?.let { PlaybackFetchResult(resource = it) }
+                            ?: resolveWithinBudget(video = false, previousFailure = currentFailure)
                     errorReason = originalAudio.errorReason
                     playbackFailure = originalAudio.failure ?: currentFailure
                     resource = originalAudio.resource ?: break
@@ -2976,8 +3003,11 @@ class MusicService :
         }
 
         fun failedForNetwork(): Boolean =
-            !PlaybackNetworkStateStore.current.connected ||
-                playbackFailure?.let { PlaybackNetworkRecovery.handles(it.media3PlaybackFailureCategory()) } == true
+            !savedAudioFailedOffline &&
+                (
+                    !PlaybackNetworkStateStore.current.connected ||
+                        playbackFailure?.let { PlaybackNetworkRecovery.handles(it.media3PlaybackFailureCategory()) } == true
+                )
 
         // A song that could not start for lack of a usable connection waits for one, as an interrupted song does.
         suspend fun startWhenReachable(): Boolean {
@@ -3962,6 +3992,7 @@ class MusicService :
         song: SongItem,
         wantVideo: Boolean = song.isVideoSong,
         readSpanProbe: Boolean = false,
+        onVideoFailure: ((Throwable) -> Unit)? = null,
     ): PlaybackFetchResult =
         withContext(Dispatchers.IO) {
             val connected = PlaybackNetworkStateStore.current.connected
@@ -4020,6 +4051,7 @@ class MusicService :
             } catch (e: Exception) {
                 Timber.tag(MUSIC_VIDEO_TAG).w(e, "resource resolve failed videoId=%s wantVideo=%s", song.id, wantVideo)
                 if (wantVideo) {
+                    onVideoFailure?.invoke(e)
                     cachedAudioResource(wantVideo = true, videoResolutionFailed = true) {
                         audioCacheManager.getCachedPlaybackResource(song)
                     }?.let { return@withContext PlaybackFetchResult(resource = it) }

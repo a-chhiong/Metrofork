@@ -69,8 +69,11 @@ import com.metrolist.shared.model.toSongItem
 import com.metrolist.shared.model.withDownloadsPlayable
 import com.metrolist.shared.model.withPlayedUpdate
 import com.metrolist.shared.model.withSavedUpdate
+import com.metrolist.shared.playback.albumMixId
 import com.metrolist.shared.playback.fromPlaylist
 import com.metrolist.shared.playback.fullArtistShelfQueue
+import com.metrolist.shared.playback.mixingQueueOrigin
+import com.metrolist.shared.playback.playlistMixId
 import com.metrolist.shared.playback.queuePlaylist
 import com.metrolist.shared.playlist.PlaylistChanges
 import com.metrolist.shared.playlist.addSongToStoredPlaylist
@@ -202,6 +205,14 @@ internal fun MobileAlbumScreen(
 
             fun occurrenceKey(song: SongItem): String = occurrenceKeys[song.id]?.firstOrNull { it.first === song }?.second ?: song.id
 
+            fun playAlbum(
+                queue: List<SongItem>,
+                index: Int = 0,
+            ) {
+                val origin = mixingQueueOrigin(albumMixId(page.album.id), queue, page.songs)
+                playbackController.playQueue(queue.fromOrderedPlaylist(null, page.album.title, origin), index)
+            }
+
             AlbumContent(
                 header =
                     if (loader.failed) {
@@ -218,9 +229,7 @@ internal fun MobileAlbumScreen(
                 album = page.album,
                 songs = page.songs,
                 text = albumContentText(),
-                onPlayAll = { queue ->
-                    playbackController.playQueue(queue)
-                },
+                onPlayAll = { queue -> playAlbum(queue) },
                 onShuffle = { queue ->
                     playbackController.shuffleQueue(queue)
                 },
@@ -239,7 +248,7 @@ internal fun MobileAlbumScreen(
                     if (selection.active) {
                         selection.toggle(occurrenceKey(song))
                     } else {
-                        playbackController.playQueue(queue, index)
+                        playAlbum(queue, index)
                     }
                 },
                 onTrackLongClick = { song, displayedSongs ->
@@ -764,7 +773,15 @@ internal fun MobilePlaylistScreen(
                     }
                 }
             }
+            val playbackQuery = selectionQuery
+            val mixId = playlistMixId(playlistId)
+            val mixOrigin =
+                mixId?.let {
+                    mixingQueueOrigin(it, sorting.sort, sorting.direction, playbackQuery.isNotBlank(), shuffled = false)
+                }
             PlaylistContent(
+                mixingPlaylistId = mixId.takeIf { playbackController is MobileMixHost },
+                onEditTransition = playbackController.mobileMixEditor(mixOrigin.takeUnless { selection.active }),
                 isTrackSelected = { selection.isSelected(key(it)) },
                 trackContainer = {
                     song,
@@ -875,14 +892,15 @@ internal fun MobilePlaylistScreen(
                 text = playlistContentText(),
                 onPlayAll = {
                     withPlaybackSongs { ordered ->
-                        val queue = ordered.filterForPlaylistSearch(selectionQuery).fromPlaylist(playlistId, playlist.title)
+                        val queue =
+                            ordered.filterForPlaylistSearch(playbackQuery).fromOrderedPlaylist(playlistId, playlist.title, mixOrigin)
                         queue.firstOrNull { !it.isUnavailable }?.let { playbackController.play(it, queue) }
                     }
                 },
                 onShuffle = {
                     withPlaybackSongs { ordered ->
                         playbackController
-                            .shuffleQueue(ordered.filterForPlaylistSearch(selectionQuery).fromPlaylist(playlistId, playlist.title))
+                            .shuffleQueue(ordered.filterForPlaylistSearch(playbackQuery).fromPlaylist(playlistId, playlist.title))
                     }
                 },
                 onMoreOptions = { onMoreOptions(playlist) },
@@ -893,7 +911,9 @@ internal fun MobilePlaylistScreen(
                     } else {
                         withPlaybackSongs { queue ->
                             val target = queue.indexOfPlaylistOccurrence(song)
-                            if (target >= 0) playbackController.playQueue(queue.fromPlaylist(playlistId, playlist.title), target)
+                            if (target >= 0) {
+                                playbackController.playQueue(queue.fromOrderedPlaylist(playlistId, playlist.title, mixOrigin), target)
+                            }
                         }
                     }
                 },

@@ -193,6 +193,7 @@ import com.metrolist.shared.musiclink.parseExternalMusicLink
 import com.metrolist.shared.playback.LocalPlayerSession
 import com.metrolist.shared.playback.PlaybackSnackbarEvents
 import com.metrolist.shared.playback.SleepTimerState
+import com.metrolist.shared.playback.albumMixId
 import com.metrolist.shared.playback.queuePlaylist
 import com.metrolist.shared.playlist.PlaylistCollaboration
 import com.metrolist.shared.playlist.PlaylistPartiallyUpdatedException
@@ -221,6 +222,7 @@ import com.metrolist.shared.ui.YouTubeSyncSnackbar
 import com.metrolist.shared.ui.components.AccountPopupDialog
 import com.metrolist.shared.ui.components.AlertDialog
 import com.metrolist.shared.ui.components.BottomSheet
+import com.metrolist.shared.ui.components.BottomSheetState
 import com.metrolist.shared.ui.components.COLLAPSED_ANCHOR
 import com.metrolist.shared.ui.components.ChipShelf
 import com.metrolist.shared.ui.components.DynamicNotificationPill
@@ -587,7 +589,8 @@ fun MobileApp(
         scope.launch {
             val songs = runCatchingCancellable { GlobalYouTubeRepository.instance.getAlbum(album.id)?.songs }.getOrNull().orEmpty()
             if (songs.isNotEmpty()) {
-                playbackController.playAtGeneration(generation, songs.first(), songs)
+                val ordered = songs.fromOrderedPlaylist(null, album.title, albumMixId(album.id))
+                playbackController.playAtGeneration(generation, ordered.first(), ordered)
             } else if (generation == playbackController.explicitPlaybackGeneration) {
                 PlaybackSnackbarEvents.emit(Res.string.error_occurred)
             }
@@ -911,7 +914,10 @@ fun MobileApp(
             MiniPlayerType.EXPRESSIVE -> expressiveMiniPlayerHeight()
             else -> classicMiniPlayerHeight()
         }
-    var playerSheetSettled by remember { mutableStateOf(false) }
+    var playerSheet by remember { mutableStateOf<BottomSheetState?>(null) }
+    val playerCoversContent by remember {
+        derivedStateOf { playerSheet?.let { it.isSettledExpanded && it.progress >= 1f } == true }
+    }
     val playbackState = playerState
     val artworkSeedColor =
         rememberArtworkSeedColor(
@@ -939,8 +945,7 @@ fun MobileApp(
         NavigationContentProvider(
             LocalNavigationContainerState provides containers,
             LocalPlaybackController provides playbackController,
-            LocalContentObscured provides
-                (playerState.currentSong != null && playerSheetSettled),
+            LocalContentObscured provides playerCoversContent,
         ) {
             val isTopLevelRoute =
                 routeStack.isEmpty() &&
@@ -952,7 +957,11 @@ fun MobileApp(
             val showsMiniPlayer = playbackState.currentSong != null && currentRoute != MobileRoute.Wrapped
             val miniPlayerBackdrop = rememberContentBackdrop(Settings.shared.miniPlayerContentBlur && showsMiniPlayer)
             AdaptiveNavigationScaffold(
-                modifier = Modifier.contentBackdropSource(miniPlayerBackdrop),
+                modifier =
+                    Modifier
+                        .drawWithContent {
+                            if (!playerCoversContent) drawContent()
+                        }.contentBackdropSource(miniPlayerBackdrop),
                 layout = adaptiveLayout,
                 items = navigationItems,
                 selectedKey = selectedTab,
@@ -1259,11 +1268,6 @@ fun MobileApp(
                                                     selectTab(MobileRoute.Library)
                                                 },
                                                 onArtistClick = { open(MobileRoute.Artist(it, "")) },
-                                                currentSongId =
-                                                    remember(
-                                                        playbackController,
-                                                    ) { derivedStateOf { playerState.currentSong?.id } },
-                                                isPlaying = remember(playbackController) { derivedStateOf { playerState.isPlaying } },
                                                 isItemEnabled = isHomeItemEnabled,
                                                 contentPadding = PaddingValues(bottom = playerContentPadding),
                                                 listState = homeListState,
@@ -2287,10 +2291,10 @@ fun MobileApp(
                             sheetState.collapseSoft()
                         }
                     }
-                    SideEffect { playerSheetSettled = sheetState.isSettledExpanded }
-                    DisposableEffect(Unit) {
+                    DisposableEffect(sheetState) {
+                        playerSheet = sheetState
                         onDispose {
-                            playerSheetSettled = false
+                            playerSheet = null
                             playerSheetCoversSnackbars = false
                         }
                     }

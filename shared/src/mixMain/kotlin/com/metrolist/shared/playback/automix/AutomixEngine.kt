@@ -1,7 +1,6 @@
 package com.metrolist.shared.playback.automix
 
 import com.metrolist.shared.db.entities.SONG_ANALYSIS_KEY_SUFFIX
-import com.metrolist.shared.generated.resources.Res
 import com.metrolist.shared.playback.BEATS_PER_BAR
 import com.metrolist.shared.playback.MAX_BEATMATCH_STRETCH
 import com.metrolist.shared.playback.MixTempo
@@ -24,10 +23,30 @@ import kotlin.math.abs
 import kotlin.math.roundToLong
 import kotlin.math.sqrt
 
-private const val MODEL_FILE = "files/mix/beats.mbm"
+// The IDs are also stored with the analysis.
+private val wholeModel =
+    DownbeatModel(
+        "metrolist-beats-2",
+        "beats.mbm",
+        1_403_140,
+        "88d9fa88c87f5b9c2e0b23c2eec2a4632fcda4525dac05678acb30baeabc54f8",
+    )
+private val edgeModel =
+    DownbeatModel(
+        "metrolist-edges-1",
+        "edges.mbm",
+        1_403_140,
+        "c7c636a87767d020d3c6bb02f07f7afc38292d0bd045ae827c0d6b1ed275f678",
+    )
 
-// Stored with every analysis. Change it with the file.
-private const val MODEL_ID = "metrolist-beats-1"
+private val barModel =
+    DownbeatModel(
+        "metrolist-bars-1",
+        "bars.mbm",
+        11_144,
+        "d0915e25d42bd9496010dccbddc8e7b2430a1d572ee08e30bfcceb9f070a25ed",
+        release = "bars-v1",
+    )
 
 /**
  * A rendered transition on the outgoing track's own timeline: the outgoing player plays [pcm]
@@ -45,6 +64,7 @@ data class AutomixTransition(
     val fadeEndMs: Long,
     /** Original stereo PCM centred on the resume frame, for packet rounding at a gapless join. */
     val resumePcm: FloatArray,
+    val entryPcm: FloatArray,
     /** The player restores this factor with its own normalization, after the PCM16 splice. */
     val headroom: Float,
 ) {
@@ -54,22 +74,29 @@ data class AutomixTransition(
 }
 
 class AutomixEngine {
-    private suspend fun loadModel() = MixBeatModel(Res.readBytes(MODEL_FILE), MODEL_ID)
+    private suspend fun loadModel() = MixBeatModel(wholeModel.bytes(), wholeModel.id)
 
     /** The beats around both ends of a song, or null when they don't settle its tempo. Called by the single analysis worker. */
     internal suspend fun analyzeEdges(
         mono: MonoPcm,
         isCancelled: () -> Boolean,
-    ): TransitionPulse? = loadModel().transitionPulse(mono) { if (isCancelled()) throw MixCancelledException() }
+    ): TransitionPulse? {
+        if (mono.size <= 60 * AUTOMIX_ANALYSIS_SAMPLE_RATE) return null
+        val model = MixBeatModel(edgeModel.bytes(), edgeModel.id)
+        val bars = barModel.optionalBytes()?.let(::MixBarModel)
+        return model.transitionPulse(mono, bars) { if (isCancelled()) throw MixCancelledException() }
+    }
 
     /** The beats of a whole song. Called by the single analysis worker. */
     internal suspend fun analyzeWhole(
         mono: FloatArray,
         isCancelled: () -> Boolean,
     ): TransitionPulse {
+        val windows = VocalWindows(loadModel())
+        val checkCancelled = { if (isCancelled()) throw MixCancelledException() }
         val audio =
-            LocalSongAnalyzer(loadModel())
-                .analyze(mono, cancellationCheck = { if (isCancelled()) throw MixCancelledException() })
+            LocalSongAnalyzer(windows)
+                .analyze(mono, cancellationCheck = checkCancelled)
                 .audio
         val beats = audio.beats.map { it.seconds }
         return TransitionPulse(
@@ -78,6 +105,7 @@ class AutomixEngine {
             beats,
             audio.downbeatSeconds,
             audio.detectorId + SONG_ANALYSIS_KEY_SUFFIX,
+            windows.envelope(mono.size, checkCancelled),
         )
     }
 
@@ -112,14 +140,18 @@ class AutomixEngine {
                 spec.automation(),
                 outgoingTempo?.at(timing.fadeStart)?.bpm,
             )
+        val pcm = renderMix(mix, blend, outgoing::read, incomingGain.coerceAtMost(1f), isCancelled)
+        // The last grain determines where the player resumes.
+        if (blend.resumeFrame >= incoming.endFrame) return null
         return AutomixTransition(
             sampleRate = rate,
             startFrame = blend.start,
             endFrame = blend.end,
-            pcm = renderMix(mix, blend, outgoing::read, incomingGain.coerceAtMost(1f), isCancelled),
+            pcm = pcm,
             nextStartMs = blend.nextStartMs,
             fadeStartMs = (timing.fadeStart * 1000).roundToLong(),
             fadeEndMs = (timing.fadeEnd * 1000).roundToLong(),
+            entryPcm = outgoing.read(blend.start, entryBlendFrames(rate)),
             resumePcm = incoming.read(blend.resumeFrame - rate / 10, rate / 5),
             headroom = incomingGain.coerceAtLeast(1f),
         )
@@ -130,15 +162,16 @@ class AutomixEngine {
  * The blend's place in both songs, in seconds: it runs from [fadeStart] to [fadeEnd] on the outgoing song's clock, the
  * incoming song follows [plan] from [incomingStart], and the outgoing one is gone after [handoff].
  */
-internal class Timing(
-    val fadeStart: Double,
-    val fadeEnd: Double,
+internal actual class Timing(
+    actual val fadeStart: Double,
+    actual val fadeEnd: Double,
     val handoff: Double,
     val incomingStart: Double,
     val plan: MixPlan?,
     val bar: Double,
 ) {
-    fun incomingSeconds(seconds: Double) = plan?.secondSourceTime(seconds) ?: crossfadeNextStartSeconds(fadeStart, incomingStart, seconds)
+    actual fun incomingSeconds(seconds: Double) =
+        plan?.secondSourceTime(seconds) ?: crossfadeNextStartSeconds(fadeStart, incomingStart, seconds)
 
     fun incomingFrame(
         offset: Long,
@@ -146,7 +179,7 @@ internal class Timing(
     ): Long = (incomingSeconds(fadeStart + offset.toDouble() / rate) * rate).roundToLong()
 }
 
-internal fun timingOf(
+internal actual fun timingOf(
     spec: MixingTransitionSpec,
     outgoingTempo: MixTempo?,
     incomingTempo: MixTempo?,
@@ -191,9 +224,14 @@ internal class Blend(
     // Both players leave the last fraction of a second to natural EOF instead of scheduling an early cut.
     private val handoff = (timing.handoff * rate).roundToLong()
     val end = if (outgoingEnd - handoff <= rate * AUTOMIX_HANDOFF_TOLERANCE_MS / 1000) outgoingEnd else handoff
-    val nextStartMs = (incomingFrame(end) * 1000.0 / rate).roundToLong()
-    val resumeFrame = (nextStartMs * rate / 1000.0).roundToLong()
-    private val stretch = timing.plan?.let { TimeStretch(rate, start, ::incomingFrame, incoming) }
+
+    // When EOF cuts the tempo release short, keep following the beat grid for longer.
+    private val handoffFrames = if (timing.plan != null && end < handoff) rate / 25 else rate / 10
+    private val handoffStart = maxOf(start, end - handoffFrames)
+    private val stretch = timing.plan?.let { TimeStretch(rate, start, end, handoffStart, ::incomingFrame, incoming) }
+    private val plannedStartMs = (incomingFrame(end) * 1000.0 / rate).roundToLong()
+    val nextStartMs get() = stretch?.nextStartMs ?: plannedStartMs
+    val resumeFrame get() = (nextStartMs * rate / 1000.0).roundToLong()
 
     fun incomingFrame(frame: Long): Long = timing.incomingFrame(frame - start, rate)
 
@@ -227,7 +265,7 @@ internal class Blend(
         mixed: FloatArray,
         gain: Float,
     ) {
-        val from = maxOf(start, end - rate / 10)
+        val from = handoffStart
         if (frame + count <= from) return
         val original = incoming(resumeFrame + frame - end, count)
         for (i in maxOf(0L, from - frame).toInt() until count) {

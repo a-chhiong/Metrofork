@@ -1,8 +1,10 @@
 package com.metrolist.shared.playback
 
 import com.metrolist.shared.db.entities.SongAnalysisEntity
+import com.metrolist.shared.playback.automix.timingOf
 import com.metrolist.shared.ui.components.camelotKey
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -16,6 +18,12 @@ private const val FULL_ENERGY_SHARE = 0.75f
 
 /** Auto's entry skips bars under this share of the song's typical loudness. */
 private const val QUIET_SHARE = 0.3f
+
+/** Minimum sustained change in bar loudness, relative to the song's typical level. */
+private const val PHRASE_CHANGE_SHARE = 0.15f
+
+/** A vocal activity score of 0.31 on the model's 1..255 scale. Zero means unknown. */
+private const val VOCAL_THRESHOLD = 80
 
 /** The most an Auto blend may cut from the outgoing song's end, and skip of the incoming song's start. */
 private const val MAX_CUT_SECONDS = 45.0
@@ -38,6 +46,7 @@ class MixSong(
     val envelopeStartSeconds: Double = 0.0,
     val tempo: MixTempo? = null,
     val keyName: String? = null,
+    val vocals: ByteArray? = null,
 ) {
     val bpm get() = tempo?.bpm
     val beats = tempo?.beats ?: doubleArrayOf()
@@ -45,7 +54,7 @@ class MixSong(
 
     fun edge(outgoing: Boolean): MixSong {
         val local = tempo?.edge(outgoing)
-        return if (local === tempo) this else MixSong(durationSeconds, envelope, envelopeStartSeconds, local, keyName)
+        return if (local === tempo) this else MixSong(durationSeconds, envelope, envelopeStartSeconds, local, keyName, vocals)
     }
 }
 
@@ -57,13 +66,13 @@ fun SongAnalysisEntity?.toMixSong(fallbackDurationSeconds: Double): MixSong {
         envelope = waveform,
         tempo = this?.tempo,
         keyName = this?.keyName,
+        vocals = this?.vocals,
     )
 }
 
 /**
- * The Auto blend of a pair, on the whole songs' clocks: a short one that ends about where the outgoing song stops playing
- * at full energy, with the incoming song entering on its first downbeat that isn't very quiet. Without usable beats and loudness for both songs, or tempos that can be
- * matched, it is a short timed crossfade that still skips silence. Playback and the editor both use it.
+ * Playback and the editor share Auto's cues. Start at the last sustained outgoing bars and the first audible
+ * incoming bars, then compare the overlaps around them. Without a usable match, crossfade around silence.
  */
 fun autoMixSpec(
     from: MixSong,
@@ -100,13 +109,16 @@ fun autoMixSpec(
         }
         val outgoingStart = outgoingStartSeconds(outgoing, outgoingBars, overlap, starts, matched)
         val incomingStart = incomingStartSeconds(incoming, incomingBars, entries.endInclusive).coerceIn(entries)
-        return MixingTransitionSpec(
-            outgoingStartMs = (outgoingStart * 1000).roundToLong(),
-            incomingStartMs = (incomingStart * 1000).roundToLong(),
-            bars = bars,
-            beatMatch = matched,
-            timedSeconds = timed.takeUnless { matched },
-        )
+        val initial =
+            MixingTransitionSpec(
+                outgoingStartMs = (outgoingStart * 1000).roundToLong(),
+                incomingStartMs = (incomingStart * 1000).roundToLong(),
+                bars = bars,
+                beatMatch = matched,
+                timedSeconds = timed.takeUnless { matched },
+            )
+        if (!matched || pulse == null || outgoingBars == null || incomingBars == null) return initial
+        return initial.refineCues(outgoingBars, outgoingStart, incomingBars, incomingStart, pulse)
     }
 
     if (pulse != null) {
@@ -117,6 +129,83 @@ fun autoMixSpec(
         }
     }
     return checkNotNull(spec(MIXING_BAR_COUNTS.first(), matched = false))
+}
+
+private fun MixingTransitionSpec.refineCues(
+    outgoing: SongBars,
+    outgoingStart: Double,
+    incoming: SongBars,
+    incomingStart: Double,
+    pulse: Pair<Int, Int>,
+): MixingTransitionSpec {
+    val exit = outgoing.starts.asList().binarySearch(outgoingStart)
+    val entry = incoming.starts.asList().binarySearch(incomingStart)
+    if (exit < 0 || entry < 0) return this
+
+    // Keep at least as much of each song as the original cues, even when shortening the blend.
+    val end = exit + bars
+    val firstBeat = nearestIndex(outgoing.song.beats, outgoingStart)
+    val lastBeat = outgoing.song.beats.getOrNull(firstBeat + bars * BEATS_PER_BAR) ?: return this
+    if (outgoing.starts.getOrNull(end) != lastBeat) return this
+
+    // Keep loudness-only selection when the original beat windows lack vocal predictions.
+    val furthest = entry + bars * pulse.second / pulse.first
+    val scoreVocals = outgoing.hasVocals(exit) && incoming.hasVocals(furthest)
+    var best = this
+    var leastOverlap = Double.POSITIVE_INFINITY
+    var mostBoundaries = 0
+    for (length in MIXING_BAR_COUNTS.asReversed()) {
+        if (length > bars) continue
+        val incomingLength = length * pulse.second / pulse.first
+        val seconds = crossfadeSeconds(length, outgoing.song.bpm)
+        val bounds = transitionStartLimits(outgoing.song.durationSeconds, incoming.song.durationSeconds, seconds)
+        val earliestEnd = outgoing.song.durationSeconds - MAX_CUT_SECONDS
+        for (finish in end..min(end + length / 2, outgoing.starts.lastIndex)) {
+            // Extend into a tail, but stop before a new loud passage.
+            if (finish > end && outgoing.full[finish - 1]) break
+            val startBar = finish - length
+            val start = outgoing.starts[startBar]
+            if (start !in bounds.outgoing || start < earliestEnd - seconds) continue
+            if (outgoing.starts[finish] !in earliestEnd..bounds.outgoing.endInclusive + seconds) continue
+            if (!outgoing.steadyWindow(startBar, length)) continue
+            entries@ for (entryBar in entry downTo maxOf(0, entry - incomingLength / 2)) {
+                if (!incoming.steadyWindow(entryBar, incomingLength)) continue
+                val loud = seconds * overlapCost(outgoing, startBar, length, incoming, entryBar, incomingLength)
+                if (!loud.isFinite() || loud > leastOverlap) continue
+                val candidate =
+                    copy(
+                        outgoingStartMs = (start * 1000).roundToLong(),
+                        incomingStartMs = (incoming.starts[entryBar] * 1000).roundToLong(),
+                        bars = length,
+                    )
+                // A short break can move to a different waveform sample as playback follows each beat.
+                val timing = timingOf(candidate, outgoing.song.tempo, incoming.song.tempo)
+                val duration = timing.fadeEnd - timing.fadeStart
+                val samples = ceil(duration * MIXING_WAVEFORM_PER_SECOND).toInt()
+                var clashes = 0
+                for (sample in 0 until samples) {
+                    val time = timing.fadeStart + duration * (sample + 0.5) / samples
+                    val a = outgoing.sample(time)
+                    val b = incoming.sample(timing.incomingSeconds(time))
+                    if (outgoing.quietAt(a) && incoming.quietAt(b)) continue@entries
+                    if (scoreVocals) {
+                        val first = outgoing.vocalAt(a)
+                        val second = incoming.vocalAt(b)
+                        // A timed fallback can run past the incoming beat window.
+                        if (first == 0 || second == 0) continue@entries
+                        if (first >= VOCAL_THRESHOLD && second >= VOCAL_THRESHOLD) clashes++
+                    }
+                }
+                val cost = loud + duration * clashes / samples
+                val boundaries = outgoing.phraseBoundaries(startBar, length) + incoming.phraseBoundaries(entryBar, incomingLength)
+                if (cost > leastOverlap || (cost == leastOverlap && boundaries <= mostBoundaries)) continue
+                leastOverlap = cost
+                mostBoundaries = boundaries
+                best = candidate
+            }
+        }
+    }
+    return best
 }
 
 /** A short edge can fit fewer bars than the song. Keep the skip and cut limits even after a retry. */
@@ -199,11 +288,52 @@ private fun MixSong.audibleSeconds(): ClosedFloatingPointRange<Double> {
 
 /** A song's bars, and which of them play at full energy. */
 private class SongBars(
+    val song: MixSong,
     val starts: DoubleArray,
     private val barSeconds: Double,
-    private val full: BooleanArray,
-    private val quiet: BooleanArray,
+    private val loudness: FloatArray,
+    typical: Float,
 ) {
+    private val quietLevel = typical * QUIET_SHARE
+    private val phraseChange = typical * PHRASE_CHANGE_SHARE
+    val full = BooleanArray(starts.size) { loudness[it] >= typical * FULL_ENERGY_SHARE }
+    val quiet = BooleanArray(starts.size) { loudness[it] < quietLevel }
+
+    fun phraseBoundaries(
+        start: Int,
+        count: Int,
+    ): Int = boundaryAt(start) + boundaryAt(start + count)
+
+    // Both bars on one side must be louder than both on the other, so a lone hit or dip cannot mark a phrase.
+    private fun boundaryAt(bar: Int): Int {
+        if (bar < 2 || bar + 2 > starts.lastIndex) return 0
+        val rise = min(loudness[bar], loudness[bar + 1]) - max(loudness[bar - 2], loudness[bar - 1])
+        val drop = min(loudness[bar - 2], loudness[bar - 1]) - max(loudness[bar], loudness[bar + 1])
+        return if (max(rise, drop) >= phraseChange && steadyWindow(bar - 2, 4)) 1 else 0
+    }
+
+    fun sample(time: Double) = ((time - song.envelopeStartSeconds) * MIXING_WAVEFORM_PER_SECOND).toInt()
+
+    fun quietAt(index: Int) = (song.envelope?.loudnessAt(index) ?: 0f) < quietLevel
+
+    fun hasVocals(bar: Int): Boolean {
+        val time = starts.getOrNull(bar) ?: return false
+        return vocalAt(sample(time)) != 0
+    }
+
+    fun vocalAt(index: Int) = (song.vocals?.getOrNull(index)?.toInt() ?: 0) and 255
+
+    /** Only compare whole, measured bars on the beat grid the renderer will use. */
+    fun steadyWindow(
+        start: Int,
+        count: Int,
+    ): Boolean {
+        if (start + count > starts.lastIndex) return false
+        val beat = nearestIndex(song.beats, starts[start])
+        if ((0..count).any { song.beats.getOrNull(beat + it * BEATS_PER_BAR) != starts[start + it] }) return false
+        return song.isSteady(starts[start], crossfadeSeconds(count, song.bpm))
+    }
+
     /** Where the last two full bars in a row end; a lone loud hit in a quiet outro doesn't count. */
     fun fullEnergyEndSeconds(): Double? {
         val last = full.indices.lastOrNull { full[it] && (it == 0 || full[it - 1]) } ?: return null
@@ -212,6 +342,31 @@ private class SongBars(
 
     /** The first bar from [from] that isn't very quiet; [from] when all are. */
     fun firstNotQuiet(from: Int): Int = (from until quiet.size).firstOrNull { !quiet[it] } ?: from
+}
+
+/** Share of the blend where both songs play at full energy. Keep the leading song audible in each half. */
+private fun overlapCost(
+    outgoing: SongBars,
+    exit: Int,
+    bars: Int,
+    incoming: SongBars,
+    entry: Int,
+    incomingBars: Int,
+): Double {
+    // At half or double time, compare each bar on the faster grid with its partner on the slower one.
+    val steps = max(bars, incomingBars)
+    // A gap or a hard cut would also score zero, so require both songs for at least half the blend.
+    var audibleOverlap = 0
+    var overlap = 0
+    for (step in 0 until steps) {
+        val a = exit + step * bars / steps
+        val b = entry + step * incomingBars / steps
+        val quietLead = if (step < steps / 2) outgoing.quiet[a] else incoming.quiet[b]
+        if (quietLead) return Double.POSITIVE_INFINITY
+        if (!outgoing.quiet[a] && !incoming.quiet[b]) audibleOverlap++
+        if (outgoing.full[a] && incoming.full[b]) overlap++
+    }
+    return if (audibleOverlap >= steps / 2) overlap.toDouble() / steps else Double.POSITIVE_INFINITY
 }
 
 /** Null when the beats, downbeats or envelope are too thin to measure bars with. */
@@ -237,10 +392,5 @@ private fun MixSong.bars(): SongBars? {
     val middle = loudness.filterIndexed { bar, _ -> starts[bar] in durationSeconds * 0.25..durationSeconds * 0.75 }
     val typical = middle.ifEmpty { loudness.toList() }.sorted().let { it[it.size / 2] }
     if (typical < SILENCE_LEVEL) return null
-    return SongBars(
-        starts.toDoubleArray(),
-        barSeconds,
-        full = BooleanArray(starts.size) { loudness[it] >= typical * FULL_ENERGY_SHARE },
-        quiet = BooleanArray(starts.size) { loudness[it] < typical * QUIET_SHARE },
-    )
+    return SongBars(this, starts.toDoubleArray(), barSeconds, loudness, typical)
 }

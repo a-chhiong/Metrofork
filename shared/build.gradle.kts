@@ -102,6 +102,19 @@ interface ArchiveOps {
 }
 val archiveOps = objects.newInstance<ArchiveOps>().archiveOperations
 
+// BeatWeave publishes its common Kotlin sources but no Apple binaries. Keep the same version on every target.
+val iosBeatWeaveSources = configurations.create("iosBeatWeaveSources") { isTransitive = false }
+dependencies {
+    add(iosBeatWeaveSources.name, "${libs.beatweave.analysis.get()}:sources@jar")
+    add(iosBeatWeaveSources.name, "${libs.beatweave.learned.beats.get()}:sources@jar")
+}
+val unpackIosBeatWeave by tasks.registering(Sync::class) {
+    val archives = archiveOps
+    from(iosBeatWeaveSources.elements.map { files -> files.map { archives.zipTree(it.asFile) } })
+    include("commonMain/**/*.kt")
+    into(layout.buildDirectory.dir("generated/beatweave"))
+}
+
 val windowsArm64FfmpegNatives =
     windowsArm64FfmpegClasspath?.incoming?.files?.let { classpath ->
         val java =
@@ -356,6 +369,7 @@ kotlin {
         iosArm64(),
         iosSimulatorArm64(),
     ).forEach { iosTarget ->
+        iosTarget.compilerOptions.freeCompilerArgs.add("-Xklib-relative-path-base=$rootDir")
         iosTarget.compilations.getByName("main").cinterops.create("playbackObservation") {
             definitionFile.set(project.file("src/iosMain/cinterop/playbackObservation.def"))
         }
@@ -382,7 +396,7 @@ kotlin {
         }
         getByName("commonMain") {
             dependencies {
-                implementation("com.github.nyxiereal.glyphmind:glyphmind:0.3.0")
+                implementation("com.github.nyxiereal.glyphmind:glyphmind:0.4.2")
                 api("com.github.MetrolistGroup.innertubex:innertubex:$innerTubeXVersion")
                 api(libs.runtime)
                 api(libs.foundation)
@@ -456,6 +470,7 @@ kotlin {
         }
         val jvmSharedMain =
             create("jvmSharedMain") {
+                kotlin.srcDir("src/mixMain/kotlin")
                 dependsOn(getByName("commonMain"))
                 dependencies {
                     implementation(project(":listenTogetherProto"))
@@ -532,6 +547,8 @@ kotlin {
             }
         }
         getByName("iosMain") {
+            kotlin.srcDir("src/mixMain/kotlin")
+            kotlin.srcDir(unpackIosBeatWeave)
             dependsOn(skikoMain)
             dependencies {
                 implementation("io.coil-kt.coil3:coil-network-ktor3:${libs.versions.coil.get()}") {

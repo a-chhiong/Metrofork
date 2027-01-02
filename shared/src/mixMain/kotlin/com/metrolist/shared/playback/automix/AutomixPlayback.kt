@@ -12,13 +12,13 @@ import com.metrolist.shared.playback.MixingTransitionSpec
 import com.metrolist.shared.playback.MusicQueueState
 import com.metrolist.shared.playback.UnsupportedMixSongException
 import com.metrolist.shared.playback.autoMixSpec
-import com.metrolist.shared.playback.ffmpeg.DirectPlaybackCache
 import com.metrolist.shared.playback.loudnessEnvelope
 import com.metrolist.shared.playback.normalizationGain
 import com.metrolist.shared.playback.toMixSong
 import com.metrolist.shared.state.keepLastOnDatabaseFailure
 import com.metrolist.shared.utils.Logger
 import com.metrolist.shared.youtube.playback.PlaybackResource
+import kotlinx.atomicfu.atomic
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -39,9 +39,9 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import org.metrolist.beatweave.MixCancelledException
-import java.io.File
-import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToLong
+import kotlin.time.Clock
+import kotlin.time.TimeSource
 
 private const val TAG = "Automix"
 
@@ -64,9 +64,6 @@ internal class AutomixPlatform(
     /** Lowers the calling thread's priority; the returned function restores it. */
     val enterBackground: () -> () -> Unit = { {} },
 )
-
-/** Null where Mix is unavailable. */
-internal expect fun automixPlatform(): AutomixPlatform?
 
 /** A part of a song: [seconds] of it from [startSeconds], or up to its end when [startSeconds] is null. */
 internal class AutomixWindow(
@@ -91,21 +88,6 @@ internal class AutomixWindow(
     }
 }
 
-/** Decodes [window] of [source] at [sampleRate], or at its own rate when null. */
-internal expect fun decodeAutomixTrack(
-    source: File,
-    sampleRate: Int?,
-    window: AutomixWindow,
-    isCancelled: () -> Boolean,
-): SongPcm
-
-/** The whole of [source] as 22050 Hz mono, on the same clock as [decodeAutomixTrack]'s. */
-internal expect fun decodeAutomixMono(
-    source: File,
-    urgent: Boolean,
-    isCancelled: () -> Boolean,
-): MonoPcm
-
 actual object Automix {
     private val platform by lazy { automixPlatform() }
     private val engine = AutomixEngine()
@@ -117,7 +99,7 @@ actual object Automix {
     private var latestMix: Pair<List<Any?>, AutomixTransition>? = null
 
     // Playback transitions in progress; Mixing's background analysis waits for them so a transition is never prepared too late.
-    private val playbackPreparations = AtomicInteger()
+    private val playbackPreparations = atomic(0)
 
     /** Runs [block] with background analysis paused, for audio someone is waiting on. */
     internal fun <T> holdingAnalysis(block: () -> T): T {
@@ -140,8 +122,8 @@ actual object Automix {
         current: PlaybackResource?,
         next: PlaybackResource,
         pair: suspend () -> MixingPair?,
-        outgoingFile: suspend (PlaybackResource) -> File?,
-        incomingFile: suspend () -> File?,
+        outgoingFile: suspend (PlaybackResource) -> MixFile?,
+        incomingFile: suspend () -> MixFile?,
         playbackPosition: StateFlow<Long>,
         positionMs: () -> Long,
         isCurrent: () -> Boolean,
@@ -213,8 +195,8 @@ actual object Automix {
     }
 
     private fun prepareTransition(
-        outgoingFile: File,
-        incomingFile: File,
+        outgoingFile: MixFile,
+        incomingFile: MixFile,
         incomingGain: Float,
         outputSampleRate: Int,
         isCancelled: () -> Boolean,
@@ -222,7 +204,7 @@ actual object Automix {
         planned: MixingTransitionSpec?,
         timing: Timing?,
     ): AutomixTransition? {
-        val started = System.nanoTime()
+        val started = TimeSource.Monotonic.markNow()
         val key =
             listOf(
                 outgoingFile,
@@ -255,7 +237,7 @@ actual object Automix {
             latestMix = key to transition
             Logger.d(
                 TAG,
-                "Mixed in ${elapsedMs(started)} ms: ${transition.fadeStartMs}..${transition.fadeEndMs} ms, " +
+                "Mixed in ${started.elapsedNow().inWholeMilliseconds} ms: ${transition.fadeStartMs}..${transition.fadeEndMs} ms, " +
                     "next resumes at ${transition.nextStartMs} ms",
             )
             return transition
@@ -271,15 +253,17 @@ actual object Automix {
         dao: DatabaseDao,
         queue: StateFlow<MusicQueueState>,
         localAudio: Flow<Collection<String>> = dao.cachedAudioIds().keepLastOnDatabaseFailure(),
-        source: suspend (SongItem, Boolean) -> File?,
+        source: suspend (SongItem, Boolean) -> MixFile?,
     ) = MixingAnalysisQueue(
         scope = scope,
-        isAnalyzed = dao::hasSongAnalysis,
-        analyze = analyze@{ song, urgent, full, isWanted, publish ->
+        fullAnalysisHasVocals = dao::fullAnalysisHasVocals,
+        analyze = analyze@{ song, urgent, full, vocalsOnly, isWanted, publish ->
             val device = platform ?: return@analyze null
-            val partial = dao.songAnalysis(song.id)?.takeIf { it.isPartial }
-            if (!full && partial != null) {
-                partial
+            val saved = dao.songAnalysis(song.id)?.takeIf { it.isPartial || it.waveform != null }
+            if (vocalsOnly && saved == null) throw AnalysisDeferredException()
+            if (vocalsOnly && saved?.vocals != null) return@analyze saved
+            if (!full && !vocalsOnly && saved != null) {
+                saved
             } else {
                 // A heat change also interrupts a pending download or native inference.
                 AnalysisStatus.waiting.remove(song.id)
@@ -293,7 +277,7 @@ actual object Automix {
                             if (reason != null) return@transformLatest
                             if (!isWanted()) throw AnalysisDeferredException()
                             val result =
-                                analyzeSong(song.id, urgent, full, partial, publish) {
+                                analyzeSong(song.id, urgent, full, vocalsOnly, saved, publish) {
                                     if (!isWanted()) throw AnalysisDeferredException()
                                     source(song, urgent)
                                 }
@@ -311,7 +295,7 @@ actual object Automix {
         onAbandoned = { AnalysisStatus.waiting.remove(it.id) },
         localSources =
             merge(
-                DirectPlaybackCache.completions.map { setOf(it) },
+                mixCompletions.map { setOf(it) },
                 flow {
                     var previous = emptySet<String>()
                     localAudio.collect { ids ->
@@ -324,13 +308,12 @@ actual object Automix {
         upNext =
             queue.map { state ->
                 val index = state.currentIndex
-                if (index < 0) return@map emptyList()
-                (index..index + 1).mapNotNull {
-                    state.entries
-                        .getOrNull(it)
-                        ?.song
-                        ?.id
-                }
+                val current = state.entries.getOrNull(index)?.song ?: return@map emptyList()
+                // Repeat-all can enqueue the first song as the last one's partner.
+                val next =
+                    state.entries.getOrNull(index + 1)
+                        ?: state.entries.firstOrNull()?.takeIf { current.queuePlaylist?.mixingOrigin != null }
+                listOfNotNull(current.id, next?.song?.id)
             },
         retry = automixDownloadsAvailable(),
         analyzeAhead = platform?.analyzeAhead ?: flowOf(false),
@@ -340,16 +323,17 @@ actual object Automix {
         songId: String,
         urgent: Boolean,
         full: Boolean,
-        partial: SongAnalysisEntity?,
+        vocalsOnly: Boolean,
+        saved: SongAnalysisEntity?,
         publish: suspend (SongAnalysisEntity) -> Unit,
-        source: suspend () -> File?,
+        source: suspend () -> MixFile?,
     ): SongAnalysisEntity? =
-        withContext(Dispatchers.IO) {
+        withContext(mixIoDispatcher) {
             val platform = platform ?: return@withContext null
             val job = coroutineContext.job
 
             fun cancelled(): Boolean {
-                while (job.isActive && playbackPreparations.get() != 0) Thread.sleep(PLAYBACK_YIELD_POLL_MS)
+                while (job.isActive && playbackPreparations.value != 0) waitForMix(PLAYBACK_YIELD_POLL_MS)
                 return !job.isActive
             }
 
@@ -362,13 +346,19 @@ actual object Automix {
                 AnalysisStatus.waiting[songId] = AnalysisWait.WIFI
                 throw AnalysisDeferredException()
             }
+            val model = if (vocalsOnly) loadVocalModel() ?: throw AnalysisDeferredException() else null
             val restore = if (urgent) null else platform.enterBackground()
             try {
-                val started = System.nanoTime()
+                val started = TimeSource.Monotonic.markNow()
                 val mono = decodeAutomixMono(file, urgent, ::cancelled)
                 if (mono.size < 3 * AUTOMIX_ANALYSIS_SAMPLE_RATE) throw UnsupportedMixSongException()
+                if (model != null && saved != null) {
+                    val vocals = model.analyzeVocals(mono) { if (cancelled()) throw MixCancelledException() }
+                    if (vocals.size != saved.waveform?.size) return@withContext null
+                    return@withContext saved.copy(vocals = vocals, analyzedAt = Clock.System.now().toEpochMilliseconds())
+                }
                 val waveform =
-                    partial?.waveform ?: loudnessEnvelope(mono.size, AUTOMIX_ANALYSIS_SAMPLE_RATE) { mono[it] }
+                    saved?.waveform ?: loudnessEnvelope(mono.size, AUTOMIX_ANALYSIS_SAMPLE_RATE) { mono[it] }
 
                 fun rowOf(pulse: TransitionPulse) =
                     SongAnalysisEntity(
@@ -380,14 +370,15 @@ actual object Automix {
                         beatsJson = Json.encodeToString(pulse.beats),
                         downbeatsJson = Json.encodeToString(pulse.downbeats),
                         detectorId = pulse.detectorId,
-                        analyzedAt = System.currentTimeMillis(),
+                        analyzedAt = Clock.System.now().toEpochMilliseconds(),
                         waveform = waveform,
+                        vocals = pulse.vocals ?: saved?.vocals,
                     )
                 val edges = if (full) null else engine.analyzeEdges(mono, ::cancelled)?.let(::rowOf)
                 if (edges?.isPartial == true) publish(edges)
                 val key =
                     try {
-                        partial?.keyName?.let { it to partial.keyConfidence }
+                        saved?.keyName?.let { it to saved.keyConfidence }
                             ?: detectKey(mono, AUTOMIX_ANALYSIS_SAMPLE_RATE, ::cancelled)
                     } catch (error: Exception) {
                         if (error is MixCancelledException || error is CancellationException) throw error
@@ -396,8 +387,15 @@ actual object Automix {
                     }
                 // Last, because it takes the samples out of the smaller buffer the other steps read.
                 val row = edges ?: rowOf(engine.analyzeWhole(mono.drain(), ::cancelled))
-                Logger.d(TAG, "Analyzed $songId ${if (row.isPartial) "edges" else "full"} in ${elapsedMs(started)} ms, urgent=$urgent")
+                Logger
+                    .d(
+                        TAG,
+                        "Analyzed $songId ${if (row.isPartial) "edges" else "full"} in ${started.elapsedNow().inWholeMilliseconds} ms, urgent=$urgent",
+                    )
                 row.copy(keyName = key?.first, keyConfidence = key?.second ?: 0.0)
+            } catch (error: AnalysisDeferredException) {
+                AnalysisStatus.waiting[songId] = AnalysisWait.WIFI
+                throw error
             } catch (error: MixCancelledException) {
                 throw CancellationException("Song analysis cancelled", error)
             } catch (error: Throwable) {
@@ -421,5 +419,3 @@ actual object Automix {
             )
         }
 }
-
-private fun elapsedMs(startedNanos: Long): Long = (System.nanoTime() - startedNanos) / 1_000_000
